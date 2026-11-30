@@ -1,0 +1,103 @@
+/* Workspace shell: sidebar, header and footer. Extracted from the former brands.css. */
+.sidebar {
+  position: relative; width: 208px; flex: none;
+  /* 品牌色微渐变：上浅下略深，让侧边栏有自己的性格，又不抢工作区。 */
+  background: linear-gradient(180deg, #f7f8fd 0%, #eef0f9 60%, #e9ecf7 100%);
+  border-right: 1px solid #dfe3ef;
+  padding: 24px 12px 16px; display: flex; flex-direction: column; min-height: 0;
+}
+.brand { display: flex; align-items: center; gap: 12px; padding: 0 8px; min-width: 0; }
+.brand-mark { width: 36px; height: 36px; display: grid; place-items: center; border-radius: 10px; background: transparent; flex: none; }
+.brand-mark img { display: block; width: 100%; height: 100%; object-fit: contain; }
+.brand > div { min-width: 0; }
+.brand strong { font-size: 18px; letter-spacing: .5px; display: block; font-weight: 650; line-height: 1.4; }
+.brand small { color: var(--ink2); font-size: 12px; display: block; margin-top: 4px; line-height: 1.5; text-wrap: balance; }
+.nav-label { font-size: 12px; color: var(--ink2); padding: 8px 12px; }
+/*
+ * 只允许纵向滚动。
+ *
+ * `overflow-y: auto` 会让 `overflow-x` 的计算值从 visible 变成 auto，于是任何一点点
+ * 横向溢出都会逼出横向滚动条。导航项 hover 的 translateX(2px) 正好会溢出去 2px——
+ * 截图里那条多余的横条就是这么来的。overflow-x: hidden 把它彻底关掉。
+ */
+.sidebar nav { display: grid; gap: 4px; overflow-y: auto; overflow-x: hidden; min-height: 0; }
+.nav-item {
+  position: relative; width: 100%; min-height: 40px;
+  justify-content: flex-start; gap: 12px;
+  border: 0; background: transparent; color: var(--ink2);
+  padding: 10px 12px; font-size: 13px; border-radius: 7px; flex-shrink: 0;
+  transition: background 140ms ease, color 140ms ease, box-shadow 140ms ease;
+}
+.nav-item span { flex: 1; text-align: left; }
+/*
+ * hover 反馈用背景 + 内阴影，不用 translateX。
+ * 位移会把元素推出容器边界，在 overflow 容器里就是横向滚动条的来源。
+ */
+.nav-item:hover:not(:disabled) {
+  background: #e4e8f6; border-color: transparent; color: var(--ink);
+  box-shadow: inset 2px 0 0 var(--accent-border);
+}
+.nav-item.active {
+  color: var(--accent); background: var(--accent-soft);
+  font-weight: 600; box-shadow: inset 0 0 0 1px var(--accent-border);
+}
+.nav-item.active::before {
+  content: ''; position: absolute; left: 0; top: 10px; bottom: 10px;
+  width: 4px; border-radius: 2px; background: var(--accent);
+  animation: nav-indicator-in 180ms ease-out;
+}
+@keyframes nav-indicator-in { from { opacity: 0; } to { opacity: 1; } }
+.sidebar-settings { margin-top: auto; padding-top: 20px; }
+.sidebar-bottom { margin-top: 16px; padding: 18px 12px 0; border-top: 1px solid #d9deec; color: var(--ink2); font-size: 12px; }
+.sidebar-version strong { display: block; color: var(--ink); font-size: 12px; font-weight: 600; }
+.sidebar-version small { display: block; margin-top: 3px; font-size: 11px; color: var(--ink2); }
+.local-dot { display: inline-block; width: 6px; height: 6px; background: var(--ok); border-radius: 50%; margin-right: 8px; vertical-align: middle; }
+.app-header { height: 60px; flex: none; padding: 0 32px; border-bottom: 1px solid var(--line); display: flex; align-items: center; gap: 12px; font-size: 12px; color: var(--ink2); background: var(--card); min-width: 0; }
+.app-header > span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; max-width: min(50%, 400px); }
+.app-header strong { font-size: 12px; font-weight: 500; color: var(--ink); white-space: nowrap; }
+.header-mode { margin-left: auto; border: 1px solid var(--line); background: var(--bg); color: var(--ink2); font-size: 12px; border-radius: 6px; padding: 2px 8px; white-space: nowrap; }
+.footer { margin: 0; padding: 8px 32px; border-top: 1px solid var(--line); display: flex; align-items: center; gap: 16px; font-size: 12px; color: var(--ink2); background: var(--card); min-width: 0; }
+.footer > button { flex: none; }
+.footer > span:not(.grow) { min-width: 0; }
+.footer .text-button { color: var(--ink2); }
+
+@media (max-width: 1024px) {
+  .sidebar { width: 184px; padding: 20px 12px 16px; }
+  .brand { gap: 8px; padding: 0 4px; }
+  .brand small { line-height: 1.6; }
+  .app-header { padding: 0 24px; }
+  .footer { padding: 8px 24px; }
+}
+@media (max-height: 760px) and (min-width: 769px) {
+  .sidebar { padding-top: 16px; }
+  .sidebar-settings { padding-top: 12px; }
+}
+@media (max-width: 768px) {
+  .sidebar {
+    width: 100%; flex-direction: row; flex-wrap: wrap; align-items: center;
+    padding: 12px 16px; gap: 12px; border-right: 0; border-bottom: 1px solid var(--line);
+    background: #f6f7fc;
+  }
+  .brand { padding: 0; gap: 8px; flex: none; }
+  .brand strong { font-size: 17px; }
+  .brand small, .sidebar > .nav-label, .sidebar-bottom { display: none; }
+  .brand-mark { width: 32px; height: 32px; border-radius: 8px; }
+  .sidebar nav { display: flex; flex: 1; flex-wrap: wrap; gap: 4px; overflow: visible; }
+  .nav-item { width: auto; min-height: 36px; gap: 6px; padding: 8px 10px; font-size: 12px; }
+  /* 横向排布下左边缘的内阴影会看起来像分隔线，去掉。 */
+  .nav-item:hover:not(:disabled) { box-shadow: none; }
+  .nav-item.active::before { display: none; }
+  .sidebar-settings { margin: 0; padding: 0; }
+  .app-header { height: 48px; gap: 8px; padding: 0 16px; }
+  .header-mode { padding: 2px 6px; }
+  .footer { padding: 8px 16px; gap: 8px; }
+  .footer > span:not(.grow) { display: none; }
+}
+@media (max-width: 480px) {
+  .sidebar { gap: 8px; }
+  .sidebar nav { flex-basis: calc(100% - 52px); }
+  .nav-item { padding: 8px; gap: 4px; }
+  .nav-item > svg { width: 15px; height: 15px; }
+  .sidebar-settings .nav-item > svg { display: none; }
+  .header-mode { display: none; }
+}

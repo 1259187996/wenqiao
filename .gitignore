@@ -1,0 +1,42 @@
+# Dependencies and generated builds
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
+
+# Local runtime data, logs, and databases
+.runtime/
+logs/
+*.log
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
+*.sqlite-*
+
+# Local environment and credentials
+.env
+.env.*
+!.env.example
+!.env.*.example
+*.pem
+*.key
+
+# Editor, agent, and OS local files
+.dsh/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Local agent tooling, test output, and packaged artifacts
+.dsh-vision-toolkit/
+.playwright-cli/
+.superpowers/
+.learnings/
+artifacts/
+output/
+*.zip
+
+# Packaged installers (electron-builder output)
+release/

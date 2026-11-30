@@ -1,0 +1,67 @@
+{
+  "name": "wenqiao-dispatch",
+  "version": "1.0.0",
+  "description": "本地文章分发机：多平台账号管理 + 文章管理 + 一键分发，可被 MCP（WorkBuddy 等 Agent）控制",
+  "main": "dist/main/index.js",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "typecheck:renderer": "tsc --noEmit -p tsconfig.renderer.json",
+    "smoke:dispatch": "npm run build:main && node scripts/smoke-dispatch-runtime.cjs && node scripts/smoke-dispatch-owner.cjs && node scripts/smoke-dispatch-migration.cjs && node scripts/smoke-dispatch-lifecycle.cjs && node scripts/smoke-dispatch-ui.cjs && node scripts/smoke-dispatch-mcp.cjs && node scripts/smoke-article-url.cjs && node scripts/smoke-zhihu-flat.cjs && node scripts/smoke-zhihu-topic.cjs && node scripts/smoke-clipboard-html.cjs && node scripts/smoke-publish-readiness.cjs && node scripts/smoke-wechat-login-guard.cjs",
+    "smoke:article-url": "node scripts/smoke-article-url.cjs",
+    "smoke:zhihu-flat": "node scripts/smoke-zhihu-flat.cjs",
+    "smoke:zhihu-topic": "node scripts/smoke-zhihu-topic.cjs",
+    "smoke:clipboard-html": "node scripts/smoke-clipboard-html.cjs",
+    "smoke:publish-readiness": "node scripts/smoke-publish-readiness.cjs",
+    "smoke:wechat-login-guard": "node scripts/smoke-wechat-login-guard.cjs",
+    "smoke:auth": "node scripts/smoke-login.cjs && node scripts/smoke-login-sohu.cjs",
+    "smoke:account": "npm run build:main && node scripts/smoke-account-profile.cjs",
+    "smoke:video": "npm run build:main && node scripts/smoke-video.cjs",
+    "smoke:settings": "node scripts/smoke-settings-ui.cjs",
+    "smoke:hub": "npm run build:main && node scripts/smoke-hub.cjs",
+    "smoke:content": "npm run build:main && node scripts/smoke-published-reader.cjs && node scripts/smoke-published-routing.cjs && node scripts/smoke-published-content.cjs && node scripts/smoke-published-cache.cjs && node scripts/smoke-published-access.cjs && node scripts/smoke-published-policy.cjs && node scripts/smoke-published-social.cjs && node scripts/smoke-published-articles.cjs && node scripts/smoke-published-video.cjs",
+    "build:main": "tsc -p tsconfig.json && node scripts/build-shell-assets.cjs",
+    "build:renderer": "vite build",
+    "build": "npm run build:main && npm run build:renderer",
+    "dev:renderer": "vite",
+    "start": "npm run build && electron dist/main/index.js",
+    "serve": "node dist/main/server/standalone.js",
+    "mcp": "node mcp/server.mjs",
+    "smoke:cli": "npm run build:main && node scripts/smoke-cli.cjs && node scripts/smoke-cli-api.cjs && node scripts/smoke-cli-runtime.cjs",
+    "smoke": "node scripts/smoke-cover.cjs && node scripts/smoke-api.cjs && node scripts/smoke-mcp.cjs && node scripts/smoke-frames.cjs && node scripts/smoke-csdn-editor.cjs && node scripts/smoke-publish.cjs && node scripts/smoke-login.cjs",
+    "pack:win": "npm run build && electron-builder --win --x64",
+    "pack:mac": "npm run build && electron-builder --mac",
+    "pack:dir": "npm run build && electron-builder --dir"
+  },
+  "keywords": [
+    "electron",
+    "mcp",
+    "article",
+    "publish"
+  ],
+  "author": {
+    "name": "深圳市茹木得易科技有限公司"
+  },
+  "license": "MIT",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "better-sqlite3": "^13.0.3",
+    "dayjs": "^1.11.23",
+    "drizzle-orm": "^0.45.4",
+    "fastify": "^5.12.7",
+    "turndown": "^7.2.4",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^9.6.0",
+    "@types/node": "^26.6.5",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.1.2",
+    "electron": "^45.0.0",
+    "electron-builder": "^26.18.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "typescript": "^7.0.2",
+    "vite": "^8.3.5"
+  }
+}

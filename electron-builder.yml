@@ -1,0 +1,55 @@
+appId: com.rumudeyi.wenqiao
+productName: 文桥
+copyright: Copyright © 2026 深圳市茹木得易科技有限公司
+
+directories:
+  output: release
+  buildResources: build
+
+# 只打产物，源码与脚本不进包：dist/ 里已经是编译好的 main、preload、renderer 与 GEO 运行时。
+files:
+  - dist/**/*
+  - package.json
+  - "!**/*.map"
+
+# better-sqlite3 是原生模块，进程要按文件路径 dlopen，asar 里取不到。
+asarUnpack:
+  - node_modules/better-sqlite3/**
+
+# 生产依赖由 electron-builder 自动裁剪（devDependencies 不进包）。
+npmRebuild: false
+
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+  icon: build/icon.png
+  # 未做代码签名。这两个开关都能跳过签名，但 signAndEditExecutable 连图标、版本信息
+  # 和 asar 完整性资源一起跳过——那样打出来的 exe 顶着 Electron 默认图标、属性里写着
+  # GitHub, Inc.。signExecutable 只跳过签名，其余照写。
+  signExecutable: false
+
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: 文桥
+  artifactName: 文桥-${version}-安装包.${ext}
+  deleteAppDataOnUninstall: false
+
+mac:
+  target:
+    - target: dmg
+      arch:
+        - arm64
+  icon: build/icon.png
+  category: public.app-category.productivity
+  # 未做签名与公证：macOS 首次打开需在「隐私与安全性」里放行。
+  identity: null
+  artifactName: 文桥-${version}-${arch}.${ext}
+
+dmg:
+  artifactName: 文桥-${version}-${arch}.${ext}

@@ -1,4 +1,5 @@
-import { clipboard, ClipboardItem } from 'electron'
+import fs from 'node:fs'
+import { clipboard, ClipboardItem, nativeImage } from 'electron'
 
 /**
  * HTML → 纯文本兜底。块级标签边界换成**一个**换行。
@@ -27,6 +28,7 @@ export function htmlToPlainText(html: string): string {
 type AsyncClipboard = {
   write?: (items: unknown[]) => Promise<void>
   writeText?: (s: string) => Promise<void> | void
+  writeImage?: (img: unknown) => Promise<void> | void
   readText?: () => Promise<string> | string
 }
 
@@ -101,4 +103,58 @@ export async function readClipboardText(): Promise<string> {
   } catch {
     return ''
   }
+}
+
+/**
+ * 将本地图片文件写入系统剪贴板（用于富文本编辑器图文混排插图粘贴）。
+ *
+ * 优先使用 Electron `nativeImage.createFromPath` + `clipboard.writeImage`；
+ * 若运行在 W3C 异步剪贴板环境则退回 `ClipboardItem({ 'image/png': Blob })`。
+ */
+export async function writeClipboardImage(filePath: string): Promise<boolean> {
+  const cb = clipboard as unknown as AsyncClipboard
+  if (!filePath || !fs.existsSync(filePath)) return false
+
+  try {
+    if (typeof nativeImage?.createFromPath === 'function') {
+      const img = nativeImage.createFromPath(filePath)
+      if (img && !img.isEmpty()) {
+        if (typeof cb.writeImage === 'function') {
+          await cb.writeImage(img)
+          return true
+        }
+        if (typeof cb.write === 'function' && typeof img.toPNG === 'function') {
+          const png = img.toPNG()
+          if (png.length > 0) {
+            await cb.write([
+              new ClipboardItem({
+                'image/png': new Blob([new Uint8Array(png)], { type: 'image/png' }),
+              }),
+            ])
+            return true
+          }
+        }
+      }
+    }
+  } catch {
+    /* 兜底直接读文件 */
+  }
+
+  try {
+    if (typeof cb.write === 'function') {
+      const buf = fs.readFileSync(filePath)
+      if (buf.length > 0) {
+        const mime = /\.png$/i.test(filePath) ? 'image/png' : 'image/png'
+        await cb.write([
+          new ClipboardItem({
+            [mime]: new Blob([new Uint8Array(buf)], { type: mime }),
+          }),
+        ])
+        return true
+      }
+    }
+  } catch {
+    return false
+  }
+  return false
 }

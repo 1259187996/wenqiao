@@ -18,9 +18,13 @@ const REMOTE_IDS: Partial<Record<PlatformKey, string>> = {
   toutiaohao: 'toutiao',
   gongzhonghao: 'wechat_mp',
   csdn: 'csdn',
+  cnblogs: 'cnblogs',
+  juejin: 'juejin',
   sohu: 'sohu',
+  netease: 'netease',
   xiaohongshu: 'xiaohongshu',
   douyin: 'douyin',
+  weixin_channels: 'weixin_channels',
 }
 
 const LOCAL_KEYS = new Map<string, PlatformKey>(

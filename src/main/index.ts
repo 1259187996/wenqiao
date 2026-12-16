@@ -10,6 +10,7 @@ import { sessionManager } from './platform/session-manager'
 import { checkAllAndSync, getLoginWatchState, setCheckInterval, startLoginWatch } from './services/login-watch'
 import { startHttpServerAuto, DEFAULT_PORT } from './server/http'
 import { SPECS, PLATFORM_KEYS } from './platform/specs'
+import { searchZhihuQuestionsWithAccount } from './platform/zhihu-answer'
 import { closeDb, getSqlite } from './db'
 import { logger } from './utils/logger'
 import { APP_NAME, DATA_DIR_NAME } from './utils/paths'
@@ -53,7 +54,9 @@ app.setPath('sessionData', userDataDir)
 // 双击安装版就会抢锁失败——用户看到的就是「点了没反应」。2026-11-20 用户报障即此。
 // 提示统一放在 whenReady 里弹（那里事件循环已就绪，模态框才可靠）。
 const ownsDesktop = app.requestSingleInstanceLock()
-app.on('second-instance', () => {
+
+
+app.on('second-instance', (_event, argv) => {
   // 窗口可能只是收进了托盘（hide），这时要重新显示而不是只 focus。
   showMainWindow()
 })
@@ -192,6 +195,16 @@ function createMainWindow() {
     win.loadFile(path.join(__dirname, '../renderer/index.html'))
   }
 
+  // 记录渲染进程报错与加载失败，避免静默白屏难以定位
+  win.webContents.on('console-message', (_e, level, message, line, sourceId) => {
+    if (level >= 2) {
+      logger.warn('renderer', `[L${level}] ${message} (${sourceId}:${line})`)
+    }
+  })
+  win.webContents.on('did-fail-load', (_e, errorCode, errorDescription, validatedURL) => {
+    logger.error('renderer', `主窗口加载失败 code=${errorCode} ${errorDescription} url=${validatedURL}`)
+  })
+
   // 外链用系统浏览器打开；非 http(s) 协议一律拦掉（平台风控探测，见上方说明）
   win.webContents.setWindowOpenHandler(({ url }) => {
     if (url.startsWith('http')) {
@@ -204,6 +217,13 @@ function createMainWindow() {
   })
 
   mainWindow = win
+  // 从终端/脚本后台启动时 Windows 可能向首个窗口传递 SW_HIDE；窗口就绪后显式展示并前置，确保用户能看到界面。
+  win.once('ready-to-show', () => {
+    if (!win.isDestroyed()) {
+      win.show()
+      win.focus()
+    }
+  })
   /**
    * 点 X = 收进托盘，不退出。
    *
@@ -250,7 +270,8 @@ function quitFromTray() {
 /** 通用转发：所有渲染层调用走这一个入口 */
 const handlers: Record<string, (...args: unknown[]) => unknown | Promise<unknown>> = {
   // 文章
-  'articles:list': (status) => articleService.list(status as string | undefined),
+  'articles:list': (status, format) =>
+    articleService.list(status as string | undefined, format as string | undefined),
   'articles:get': (id) => articleService.get(Number(id)),
   'articles:create': (data) => articleService.create(data as never),
   'articles:update': (id, patch) => articleService.update(Number(id), patch as never),
@@ -271,6 +292,52 @@ const handlers: Record<string, (...args: unknown[]) => unknown | Promise<unknown
         : await dialog.showOpenDialog(opts)
     return r.canceled || !r.filePaths.length ? null : r.filePaths[0]
   },
+  /** 选择多张图集图片（图集图文 `image_text` 用） */
+  'articles:pickImages': async () => {
+    const opts: OpenDialogOptions = {
+      title: '选择图集图片（可多选）',
+      properties: ['openFile', 'multiSelections'],
+      filters: [{ name: '图片', extensions: ['jpg', 'jpeg', 'png', 'webp', 'gif'] }],
+    }
+    const r =
+      mainWindow && !mainWindow.isDestroyed()
+        ? await dialog.showOpenDialog(mainWindow, opts)
+        : await dialog.showOpenDialog(opts)
+    return r.canceled ? [] : r.filePaths
+  },
+  /** 选择单张正文插图（图文混排长文 / 问答正文插入用，返回 file:// 引用与路径） */
+  'articles:pickInlineImage': async () => {
+    const opts: OpenDialogOptions = {
+      title: '选择要插入正文的图片',
+      properties: ['openFile'],
+      filters: [{ name: '图片', extensions: ['jpg', 'jpeg', 'png', 'webp', 'gif'] }],
+    }
+    const r =
+      mainWindow && !mainWindow.isDestroyed()
+        ? await dialog.showOpenDialog(mainWindow, opts)
+        : await dialog.showOpenDialog(opts)
+    if (r.canceled || !r.filePaths.length) return null
+    const filePath = r.filePaths[0]
+    return { path: filePath, fileUrl: pathToFileURL(filePath).href, name: path.basename(filePath) }
+  },
+  /** 选择视频文件（短视频 `video` 用） */
+  'articles:pickVideo': async () => {
+    const opts: OpenDialogOptions = {
+      title: '选择视频文件',
+      properties: ['openFile'],
+      filters: [{ name: '视频', extensions: ['mp4', 'mov', 'm4v'] }],
+    }
+    const r =
+      mainWindow && !mainWindow.isDestroyed()
+        ? await dialog.showOpenDialog(mainWindow, opts)
+        : await dialog.showOpenDialog(opts)
+    return r.canceled || !r.filePaths.length ? null : r.filePaths[0]
+  },
+  /** 使用已登录知乎账号自动搜索知乎问题 */
+  'zhihu:searchQuestions': (query, accountId) =>
+    searchZhihuQuestionsWithAccount(String(query ?? ''), {
+      accountId: accountId ? Number(accountId) : undefined,
+    }),
 
   // 账号
   'accounts:list': () => accountService.list(),
@@ -297,7 +364,7 @@ const handlers: Record<string, (...args: unknown[]) => unknown | Promise<unknown
   'content:sync': (accountId, more) => publishedContentService.sync(accountId as number, more as boolean | undefined),
   'content:open': (url) => openPublishedContent(url),
 
-  // 分发
+  // 分发（与云端自动领单互斥，避免两个自动化窗口同时抢焦点/撞同一账号会话）
   'dispatch:create': (articleId, accountIds, scheduledAt) =>
     dispatchService.create(
       Number(articleId),
@@ -305,18 +372,40 @@ const handlers: Record<string, (...args: unknown[]) => unknown | Promise<unknown
       scheduledAt ? Number(scheduledAt) : undefined,
     ),
   'dispatch:list': (filter) => dispatchService.list(filter as never),
-  'dispatch:run': (id) => dispatchService.runOne(Number(id)),
-  'dispatch:fill': (id) => dispatchService.fillOne(Number(id)),
-  'dispatch:retry': (id, options) => dispatchService.retry(Number(id), options as never),
+  'dispatch:run': (id) => {
+    return dispatchService.runOne(Number(id))
+  },
+  'dispatch:fill': (id) => {
+    return dispatchService.fillOne(Number(id))
+  },
+  'dispatch:retry': (id, options) => {
+    return dispatchService.retry(Number(id), options as never)
+  },
   'dispatch:cancel': (id) => dispatchService.cancel(Number(id)),
-  'dispatch:confirmManual': (id, result) => dispatchService.confirmManual(Number(id), result as never),
+  'dispatch:confirmManual': (id, result) => {
+    const confirmed = dispatchService.confirmManual(Number(id), result as never)
+    return confirmed
+  },
   'dispatch:verifyManual': (id, attemptId) => dispatchService.verifyManual(Number(id), attemptId as string),
+  'dispatch:autoVerify': async (id) => {
+    const res = await dispatchService.verifyNeedsReview(Number(id))
+    return res
+  },
   'dispatch:reopenManual': (id, attemptId) => dispatchService.reopenManual(Number(id), attemptId as string),
-  'dispatch:runDue': () => dispatchService.runDue(),
+  'dispatch:runDue': () => {
+    return dispatchService.runDue()
+  },
+
 
   // 元信息
   'meta:platforms': () =>
-    PLATFORM_KEYS.map((k) => ({ key: k, name: SPECS[k].name, rules: SPECS[k].rules })),
+    PLATFORM_KEYS.map((k) => ({
+      key: k,
+      name: SPECS[k].name,
+      supportedFormats: SPECS[k].supportedFormats,
+      defaultFormat: SPECS[k].defaultFormat,
+      rules: SPECS[k].rules,
+    })),
   'meta:port': () => DEFAULT_PORT,
   'meta:userData': () => app.getPath('userData'),
   'meta:logDir': () => logger.dir(),
@@ -382,6 +471,7 @@ app.whenReady().then(async () => {
 
   // 登录态巡检：状态变化会通过 hub SSE 推给网页
   startLoginWatch()
+
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createMainWindow()

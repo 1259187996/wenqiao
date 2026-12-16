@@ -5,10 +5,28 @@ export type PlatformKey =
   | 'gongzhonghao'
   | 'csdn'
   | 'cnblogs'
+  | 'juejin'
   | 'sohu'
+  | 'netease'
   | 'xiaohongshu'
   | 'douyin'
   | 'weixin_channels'
+
+/**
+ * 统一内容载体（与主站 `workbench-contract.ts` / `publish-platforms.ts` 完全对齐）：
+ *  - `article`：图文长文（纯文或正文内嵌插图的图文混排）
+ *  - `image_text`：图集图文 / 图文分离（1~N 张有序图片 + 标题/配文）
+ *  - `video`：短视频（视频文件 + 可选封面 + 标题/配文）
+ *  - `answer`：问答回答（绑定或自动搜索目标问题 + 回答正文，支持文内插图）
+ */
+export type ContentCarrier = 'article' | 'image_text' | 'video' | 'answer'
+
+export const CONTENT_CARRIER_LABELS: Record<ContentCarrier, string> = {
+  article: '图文长文',
+  image_text: '图集图文',
+  video: '短视频',
+  answer: '问答回答',
+}
 
 /** 各平台的硬性规则差异，用于「一次编辑、按平台派生」 */
 export interface PlatformRules {
@@ -105,16 +123,14 @@ export interface PlatformSelectors {
    *    宽泛 selector 会把封面塞成正文图片。优先用弹窗/封面容器作用域。
    */
   cover?: string[]
-  /**
-   * 视频上传入口（file input）。
-   *
-   * 与 `cover` 分开而不是复用：同一个页面上常常同时存在视频和图片两个 upload
-   * input（抖音就是这样），靠 accept 区分；混用会把视频塞进图片控件。
-   * 未配置表示该平台还不支持发视频。
-   */
+  /** 视频上传入口（file input）。 */
   video?: string[]
+  /** 触发视频上传弹窗/区域的按钮（部分平台如视频号需先点击才出现 file input）。 */
+  videoButton?: string[]
   /** 视频上传完成的判据（出现预览播放器 / 进度到 100%）。未配置则交给发布阶段判断。 */
   videoDone?: string[]
+  /** 编辑器内嵌正文插图的 file input 兜底入口（剪贴板贴图不可用时启用）。 */
+  inlineImageInput?: string[]
   /** 展开封面设置弹窗的入口按钮（如百家号「设置封面」），不配则直接找 file input */
   coverButton?: string[]
   /** 文件赋值前必须切换的上传面板（如搜狐默认停在正文图片）。 */
@@ -254,6 +270,13 @@ export interface PlatformSelectors {
   sourceButton?: string[]
   /** 来源选项（Popover 里的按钮/选项） */
   sourceOption?: string[]
+  /** 问答载体专用选择器（如知乎回答页的「写回答」按钮、编辑器与「发布回答」按钮）。 */
+  answer?: {
+    writeButton: string[]
+    editor: string[]
+    submitButton: string[]
+    alreadyAnsweredHint?: string[]
+  }
   /**
    * 草稿态标识：命中即说明**没有真正发布**，文章停在草稿箱。
    *
@@ -266,10 +289,16 @@ export interface PlatformSelectors {
 export interface PlatformSpec {
   key: PlatformKey
   name: string
+  /** 该平台支持的内容载体列表（由能力矩阵驱动校验与路由）。 */
+  supportedFormats: ContentCarrier[]
+  /** 未显式指定载体时的默认发布载体。 */
+  defaultFormat: ContentCarrier
   /** 登录入口 */
   loginUrl: string
   /** 创作中心 / 写文章页。可含 `{token}` 占位符，运行时用 tokenUrl 取到的 token 替换 */
   editorUrl: string
+  /** 平台独立图集图文编辑页（如公众号图片消息/小绿书 `createType=8`）。 */
+  imagePostEditorUrl?: string
   /**
    * 取 token 的落地页（如公众号首页）。
    *
@@ -332,6 +361,13 @@ export interface PlatformSpec {
    */
   flatContent?: boolean
   /**
+   * 半自动发布模式（如微信公众号）：
+   * 平台强制要求管理员微信扫码确认发布、或封面需在发表前人工核对，无法全自动点完。
+   * 开启后，自动任务在填完标题/正文/摘要并关闭提示浮层后，直接置顶交接给人工扫码发表，
+   * 并在后台自动侦测发表完成、回填文章链接与关闭窗口——不再硬点发布后撞 30 秒超时报错。
+   */
+  semiAutoPublish?: boolean
+  /**
    * 内容管理列表地址。发布结束后若拿不到公开文章链接，
    * 会打开这个列表按标题回抓刚发出去的那一篇。
    */
@@ -340,11 +376,22 @@ export interface PlatformSpec {
 
 export interface ArticlePayload {
   title: string
-  /** Markdown 正文 */
+  /** 作者名（如微信公众号「作者」输入框，可选；缺省由调用方传入品牌名/账号名） */
+  author?: string
+  /** Markdown 正文（可包含内嵌图片语法 `![alt](src)`） */
   content: string
   summary?: string
   tags?: string[]
+  /** 统一内容载体（优先级高于旧版 `form`）。 */
+  format?: ContentCarrier
   coverPath?: string
+  /** 图集图文（`image_text`）的有序本地图片绝对路径列表。 */
+  imagePaths?: string[]
+  /**
+   * 正文内嵌图片映射：`{ [markdown中的原始src]: 本地绝对路径 }`。
+   * 供块级图文混排执行器直接通过剪贴板图片或文件上传注入各平台编辑器。
+   */
+  inlineImages?: Record<string, string>
   /**
    * 视频的本地绝对路径。
    *
@@ -353,15 +400,15 @@ export interface ArticlePayload {
    * 就已经被下载成本地文件（见 hub/media.ts 的 `downloadVideoToTemp`）。
    */
   videoPath?: string
+  /** 问答载体目标问题 URL（如 `https://www.zhihu.com/question/xxxx`）；留空时自动搜索。 */
+  targetUrl?: string
+  /** 问答载体自动搜索问题的关键词；留空时回退到标题。 */
+  targetQuery?: string
+  /** 是否为 AI 辅助/生成内容（用于支持 AI 声明的平台按 G3 合规要求优先勾选 AI 声明）。 */
+  aiGenerated?: boolean
   /**
-   * 显式指定「发哪种形态」。
-   *
-   * 抖音同一个页面里「发布视频 / 发布图文 / 发布文章」是三个并列 tab，
-   * 点错就是发错内容类型。靠「有没有 videoPath」「正文够不够长」去猜都不可靠
-   * ——一篇 800 字的图文笔记和一篇长文在数据上没法区分。
-   *
-   * 缺省（undefined）时按老规矩推导：有 videoPath 走视频，否则走图文。
-   * 要发平台的长文体，就在这里写 `article`。
+   * 兼容旧版「发哪种形态」字段。
+   * 新代码统一使用 `format`（`article | image_text | video | answer`）。
    */
   form?: 'image' | 'video' | 'article'
 }
@@ -369,6 +416,10 @@ export interface ArticlePayload {
 export interface PublishResult {
   url?: string
   platformArticleId?: string
+  /** 平台明确表示「审核中」或公开链接尚未生效，需等待审核通过后再回填真实链接。 */
+  pendingReview?: boolean
+  /** 审核中说明（便于日志与状态提示）。 */
+  reviewNote?: string
 }
 
 export interface LoginState {

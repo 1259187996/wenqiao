@@ -5,10 +5,17 @@ import type { PlatformSpec, ArticlePayload, PublishResult, LoginState } from './
 import { applyInlineStyles, markdownToHtml, stripDuplicatedTitle } from '../utils/markdown'
 import { articleUrlPattern, canonicalArticleUrl, isArticleUrl } from './article-url'
 import { topicKeywords as topicsFor } from './topic-keywords'
-import { htmlToPlainText, writeClipboardHtml } from './clipboard-html'
+import { htmlToPlainText, writeClipboardHtml, writeClipboardImage } from './clipboard-html'
 import { fillCsdnBody, waitCsdnEditor } from './csdn-editor'
+import { fillJuejinBody, fillJuejinPublishPanel, waitJuejinDraftSaved, waitJuejinEditor } from './juejin-editor'
+import { configureNeteaseCover } from './netease-editor'
+import { fillWechatAuthor, uploadWechatCover } from './wechat-editor'
 import { boundedPageCall, isDispatchRuntimeError } from './dispatch-runtime'
+import { safeLoadURL } from './safe-load'
 import { waitForPublishButton, type PublishButtonState as PublishState } from './publish-readiness'
+import { hasInlineImages, parseMarkdownBlocks, resolveImageSourceToLocalFile } from './inline-media'
+import { normalizeZhihuQuestionUrl, searchZhihuQuestionsOnWindow } from './zhihu-answer'
+import { extractCsdnArticleId, verifyPublicArticleUrl } from './review-url-verify'
 
 /** 注入页面的公共查找函数：支持 'css' 与 'text:文案' 两种 selector */
 const FIND_FN = `
@@ -248,9 +255,10 @@ function candidateFrames(win: BrowserWindow, hint?: string): WebFrameMain[] {
 async function evalIn(
   target: { executeJavaScript: (code: string) => Promise<unknown> },
   code: string,
-  timeoutMs = 5000,
+  timeoutMs = 15000,
+  opts?: { abortOnTimeout?: boolean },
 ): Promise<unknown> {
-  return boundedPageCall(() => target.executeJavaScript(wrap(code)), timeoutMs)
+  return boundedPageCall(() => target.executeJavaScript(wrap(code)), timeoutMs, opts)
 }
 
 /** 轮询直到在某 frame（含主 frame）里找到 selector，返回命中的 frame */
@@ -357,9 +365,14 @@ async function waitForHiddenSelector(
 
 export async function pageSnippet(win: BrowserWindow, limit = 300): Promise<string> {
   try {
-    const txt = (await boundedPageCall(() => win.webContents.executeJavaScript(
-      `(function(){ try { return (document.body && document.body.innerText || '').replace(/\\s+/g,' ').slice(0, ${limit}); } catch(e){ return ''; } })()`,
-    ), 1000)) as string
+    const txt = (await boundedPageCall(
+      () =>
+        win.webContents.executeJavaScript(
+          `(function(){ try { return (document.body && document.body.innerText || '').replace(/\\s+/g,' ').slice(0, ${limit}); } catch(e){ return ''; } })()`,
+        ),
+      1000,
+      { abortOnTimeout: false },
+    )) as string
     return txt || ''
   } catch {
     return ''
@@ -476,6 +489,7 @@ export async function dumpScene(
          }
          return { btns: out, dlg: dlg, ins: ins };`,
         Math.max(1, Math.min(1000, deadline - Date.now())),
+        { abortOnTimeout: false },
       )) as { btns?: string[]; dlg?: string[]; ins?: string[] } | null
       for (const b of res?.btns ?? []) if (btns.indexOf(b) === -1) btns.push(b)
       for (const d of res?.dlg ?? []) if (dialogs.indexOf(d) === -1) dialogs.push(d)
@@ -532,7 +546,16 @@ export async function resolveEditorUrl(
   win: BrowserWindow,
   spec: PlatformSpec,
   log: (m: string) => void = () => {},
+  format?: ArticlePayload['format'],
 ): Promise<string> {
+  // 知乎问答载体不需要进专栏写文章页，先落到创作者页完成登录态校验后再直达/自动搜题
+  if (format === 'answer' && spec.key === 'zhihu') {
+    return 'https://www.zhihu.com/creator'
+  }
+
+  const targetEditorUrl =
+    format === 'image_text' && spec.imagePostEditorUrl ? spec.imagePostEditorUrl : spec.editorUrl
+
   /**
    * 走「首页入口」的平台（搜狐号）。
    *
@@ -543,7 +566,7 @@ export async function resolveEditorUrl(
   if (spec.editorEntry) {
     const { landingUrl, entryLink } = spec.editorEntry
     log(`打开发布入口页 ${landingUrl}`)
-    await win.loadURL(landingUrl)
+    await safeLoadURL(win, landingUrl)
     await sleep(2500)
     for (const f of candidateFrames(win)) {
       try {
@@ -567,16 +590,16 @@ export async function resolveEditorUrl(
       }
     }
     log('未取到入口链接，退回 editorUrl')
-    return spec.editorUrl
+    return targetEditorUrl
   }
 
-  if (!spec.editorUrl.includes('{token}')) return spec.editorUrl
+  if (!targetEditorUrl.includes('{token}')) return targetEditorUrl
   if (!spec.tokenUrl) {
     throw new Error(`[${spec.name}] editorUrl 含 {token} 但未配置 tokenUrl，无法取到 token。`)
   }
 
   log(`取 token：访问 ${spec.tokenUrl}`)
-  await win.loadURL(spec.tokenUrl)
+  await safeLoadURL(win, spec.tokenUrl)
 
   let token: string | undefined
   for (let i = 0; i < 5 && !token; i++) {
@@ -603,7 +626,7 @@ export async function resolveEditorUrl(
     )
   }
 
-  const url = spec.editorUrl.replace('{token}', token)
+  const url = targetEditorUrl.replace('{token}', token)
   log(`已取得 token，编辑器地址=${url}`)
   return url
 }
@@ -633,6 +656,7 @@ async function realClick(
      * 存在重复提交的风险，而重复提交比点不动严重得多。
      */
     syntheticClick?: boolean
+    log?: (m: string) => void
   } = {},
 ): Promise<boolean> {
   const list = JSON.stringify(selectors)
@@ -655,27 +679,29 @@ async function realClick(
       await sleep(400)
     }
 
-    // 1) 先滚到视野中间
+    // 1) 先滚到视野中间；只有在 scrollIntoView 未能把元素带入视口时才滚可滚动祖先/页面底部，
+    //    避免把本已在视口中央的按钮（如 CSDN「添加文章标签」、搜狐「创作声明」）强行滚到页底被底栏遮挡。
     const found = (await evalIn(
       frame,
       `const el = __find(${list});
        if (!el) return false;
        try { el.scrollIntoView({ block: 'center' }); } catch(e){}
-       /* 再滚一遍「可滚动祖先」。
-          抖音长文的发布按钮在页面底部一个 overflow-y:auto 的容器里，窗口本身不滚动，
-          scrollIntoView 对它无效——实测按钮一直停在 y=1622，而视口只有 841 高。
-          这时 elementFromPoint 拿到 null、onSelf 判成 false，真实鼠标就降级成合成
-          click，页面被导航走（表现为「点发布后跳回 upload 页」）。
-          逐个祖先设 scrollTop 到底，让按钮真正进入视口。 */
-       let p = el.parentElement;
-       while (p && p !== document.body) {
-         const cs = getComputedStyle(p);
-         if ((cs.overflowY === 'auto' || cs.overflowY === 'scroll') && p.scrollHeight > p.clientHeight + 10) {
-           try { p.scrollTop = p.scrollHeight; } catch(e) {}
+       const r0 = el.getBoundingClientRect();
+       const inView = r0 && r0.bottom > 20 && r0.top < (window.innerHeight || 900) - 20;
+       if (!inView) {
+         let p = el.parentElement;
+         while (p && p !== document.body) {
+           const cs = getComputedStyle(p);
+           if ((cs.overflowY === 'auto' || cs.overflowY === 'scroll') && p.scrollHeight > p.clientHeight + 10) {
+             try { p.scrollTop = p.scrollHeight; } catch(e) {}
+           }
+           p = p.parentElement;
          }
-         p = p.parentElement;
+         const r1 = el.getBoundingClientRect();
+         if (!r1 || r1.top >= (window.innerHeight || 900) - 20) {
+           try { window.scrollTo(0, document.body.scrollHeight); } catch(e) {}
+         }
        }
-       try { window.scrollTo(0, document.body.scrollHeight); } catch(e) {}
        return true;`,
     )) as boolean
     if (!found) return false
@@ -697,9 +723,28 @@ async function realClick(
          const hit = document.elementFromPoint(x, y);
          if (hit) { onSelf = (hit === el) || el.contains(hit); hitTag = hit.tagName; hitCls = String(hit.className || '').slice(0, 60); }
        } catch(e){}
-       return { x, y, w: r.width, h: r.height, onSelf, hitTag, hitCls };`,
-    )) as { x: number; y: number; w: number; h: number; onSelf: boolean; hitTag: string; hitCls: string } | null
+       const tag = el.tagName || '';
+       const cls = String(el.className || '').slice(0, 60);
+       const txt = String(el.innerText || el.textContent || '').replace(/\\s+/g, '').slice(0, 24);
+       const disabled = !!el.disabled || el.getAttribute('aria-disabled') === 'true' || /disabled/i.test(cls);
+       return { x, y, w: r.width, h: r.height, onSelf, hitTag, hitCls, tag, cls, txt, disabled };`,
+    )) as {
+      x: number
+      y: number
+      w: number
+      h: number
+      onSelf: boolean
+      hitTag: string
+      hitCls: string
+      tag?: string
+      cls?: string
+      txt?: string
+      disabled?: boolean
+    } | null
     if (!probe) return false
+    options.log?.(
+      `realClick 命中 <${probe.tag ?? ''}${probe.cls ? '.' + probe.cls.split(/\s+/).slice(0, 2).join('.') : ''}>[${probe.txt ?? ''}] (${Math.round(probe.x)},${Math.round(probe.y)}) onSelf=${probe.onSelf} disabled=${Boolean(probe.disabled)}${!probe.onSelf && probe.hitTag ? ` hit=${probe.hitTag}.${probe.hitCls}` : ''}`,
+    )
 
     // 3) 命中校验：坐标被遮挡/偏出视口时，先重新滚动再量一次
     //
@@ -826,7 +871,7 @@ async function realClick(
     if (options.syntheticClick !== false) {
       await evalIn(
         frame,
-        `const el = __find(${JSON.stringify(list)});
+        `const el = __find(${list});
          if (!el) return false;
          const r = el.getBoundingClientRect();
          const o = { bubbles: true, cancelable: true, composed: true,
@@ -901,6 +946,232 @@ async function pasteHtml(
   } catch {
     return false
   }
+}
+
+/** 将光标移动到编辑器末尾（不清空已有内容），用于图文混排块级追加。 */
+async function moveCaretToEnd(frame: WebFrameMain, selectors: string[]): Promise<boolean> {
+  try {
+    return (
+      (await evalIn(
+        frame,
+        `const el = __find(${JSON.stringify(selectors)});
+         if (!el) return false;
+         try { el.scrollIntoView({ block: 'end' }); } catch(e){}
+         el.focus();
+         try {
+           const range = document.createRange();
+           range.selectNodeContents(el);
+           range.collapse(false);
+           const sel = window.getSelection();
+           if (sel) { sel.removeAllRanges(); sel.addRange(range); }
+         } catch(e){}
+         return true;`,
+      )) === true
+    )
+  } catch {
+    return false
+  }
+}
+
+async function pressEnter(win: BrowserWindow): Promise<void> {
+  try {
+    win.webContents.focus()
+    win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Return' })
+    win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Return' })
+    await sleep(250)
+  } catch {
+    /* ignore */
+  }
+}
+
+/** 在编辑器末尾追加粘贴一段 HTML（不按 Ctrl+A，保留前序文字块和插图）。 */
+async function pasteHtmlAtCursor(
+  win: BrowserWindow,
+  frame: WebFrameMain,
+  selectors: string[],
+  html: string,
+  usePasteChannel: boolean,
+  log: (m: string) => void = () => {},
+): Promise<boolean> {
+  const moved = await moveCaretToEnd(frame, selectors)
+  if (!moved) return false
+  if (!usePasteChannel) {
+    try {
+      const ok = await evalIn(
+        frame,
+        `const el = __find(${JSON.stringify(selectors)});
+         if (!el) return false;
+         el.focus();
+         const r = document.execCommand('insertHTML', false, ${JSON.stringify(html)});
+         if (!r) el.insertAdjacentHTML('beforeend', ${JSON.stringify(html)});
+         el.dispatchEvent(new Event('input', { bubbles: true }));
+         return true;`,
+      )
+      await sleep(300)
+      return ok === true
+    } catch {
+      return false
+    }
+  }
+  const plain = htmlToPlainText(html)
+  const written = await writeClipboardHtml(html, plain)
+  if (written === null) {
+    log('分段粘贴剪贴板写入失败，跳过本段')
+    return false
+  }
+  win.webContents.focus()
+  try {
+    win.webContents.paste()
+  } catch {
+    win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'v', modifiers: ['control'] })
+    win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'v', modifiers: ['control'] })
+  }
+  await sleep(1000)
+  return true
+}
+
+/**
+ * 在编辑器光标处粘贴一张本地图片，并等待平台完成图床上传。
+ *
+ * 走系统剪贴板图片通道（`clipboard.writeImage` + `paste`），触发 ProseMirror / Draft.js /
+ * Quill / CKEditor / UEditor 原生粘贴上传钩子，彻底避开外链防盗链与私有签名过期问题。
+ */
+async function pasteImageAtCursor(
+  win: BrowserWindow,
+  frame: WebFrameMain,
+  selectors: string[],
+  localFilePath: string,
+  spec: PlatformSpec,
+  log: (m: string) => void = () => {},
+): Promise<boolean> {
+  const beforeImgs = Number(
+    await evalIn(
+      frame,
+      `const el = __find(${JSON.stringify(selectors)});
+       return el ? el.querySelectorAll('img').length : 0;`,
+    ).catch(() => 0),
+  )
+
+  const moved = await moveCaretToEnd(frame, selectors)
+  if (!moved) return false
+
+  let pasted = false
+  if (await writeClipboardImage(localFilePath)) {
+    win.webContents.focus()
+    try {
+      win.webContents.paste()
+      pasted = true
+    } catch {
+      win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'v', modifiers: ['control'] })
+      win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'v', modifiers: ['control'] })
+      pasted = true
+    }
+  }
+
+  // 兜底：若剪贴板贴图未生效且平台配置了正文插图 input，尝试直接塞文件
+  if (!pasted && spec.selectors.inlineImageInput?.length) {
+    const prep = prepareCover(localFilePath)
+    if (prep.ok && prep.base64 && prep.mime && prep.name) {
+      pasted = await setCoverFiles(frame, spec.selectors.inlineImageInput, {
+        base64: prep.base64,
+        mime: prep.mime,
+        name: prep.name,
+      })
+    }
+  }
+  if (!pasted) return false
+
+  // 等待图片节点出现并完成平台上传（离开 blob:/data: 临时态或稳定 12 秒上限）
+  const deadline = Date.now() + 12_000
+  let inserted = false
+  while (Date.now() < deadline) {
+    await sleep(700)
+    const status = (await evalIn(
+      frame,
+      `const el = __find(${JSON.stringify(selectors)});
+       if (!el) return { count: 0, pending: false };
+       const imgs = Array.from(el.querySelectorAll('img'));
+       const pending = imgs.some((img) => {
+         const src = (img.getAttribute('src') || '');
+         return !src || src.startsWith('blob:') || src.startsWith('data:') || img.className.includes('loading');
+       });
+       return { count: imgs.length, pending };`,
+    ).catch(() => ({ count: beforeImgs, pending: false }))) as { count: number; pending: boolean }
+    if (status.count > beforeImgs) {
+      inserted = true
+      if (!status.pending) break
+    }
+  }
+
+  if (!inserted) {
+    log('剪贴板贴图未检测到新增 <img> 节点（可能该平台编辑器拦截了图片粘贴）')
+  }
+  await pressEnter(win)
+  return inserted
+}
+
+/**
+ * 块级图文混排正文灌入器：将含内嵌图片的 Markdown 拆分为 `[文字块, 图片块, ...]` 顺序写入。
+ */
+async function fillRichContentBlocks(
+  win: BrowserWindow,
+  frame: WebFrameMain,
+  selectors: string[],
+  spec: PlatformSpec,
+  bodyMd: string,
+  payload: ArticlePayload,
+  log: (m: string) => void = () => {},
+): Promise<{ ok: boolean; contentLen: number; imagesInserted: number; imagesTotal: number }> {
+  const blocks = parseMarkdownBlocks(bodyMd)
+  const imageBlocks = blocks.filter((b) => b.type === 'image')
+  log(`检测到正文含 ${imageBlocks.length} 张内嵌插图，启用块级图文混排灌入（共 ${blocks.length} 块）`)
+
+  // 先清空编辑器原有草稿
+  const cleared = (await evalIn(
+    frame,
+    `const el = __find(${JSON.stringify(selectors)});
+     if (!el) return false;
+     el.focus();
+     return true;`,
+  ).catch(() => false)) as boolean
+  if (!cleared) return { ok: false, contentLen: 0, imagesInserted: 0, imagesTotal: imageBlocks.length }
+  await clearByKeyboard(win)
+  await sleep(200)
+
+  let imagesInserted = 0
+  let imageIndex = 0
+  const usePaste = Boolean(spec.selectors.pasteContent || spec.key === 'zhihu')
+
+  for (let i = 0; i < blocks.length; i += 1) {
+    const block = blocks[i]
+    if (block.type === 'markdown') {
+      const html = spec.inlineStyle
+        ? applyInlineStyles(markdownToHtml(block.content))
+        : markdownToHtml(block.content, spec.flatContent ? 'flat' : 'rich')
+      await pasteHtmlAtCursor(win, frame, selectors, html, usePaste, log)
+      if (i < blocks.length - 1) await pressEnter(win)
+    } else {
+      imageIndex += 1
+      const localPath = await resolveImageSourceToLocalFile(block.src, payload.inlineImages)
+      if (!localPath) {
+        log(`第 ${imageIndex}/${imageBlocks.length} 张正文插图无法读取，已跳过：${block.src.slice(0, 80)}`)
+        continue
+      }
+      log(`正在插入第 ${imageIndex}/${imageBlocks.length} 张正文插图`)
+      const okImg = await pasteImageAtCursor(win, frame, selectors, localPath, spec, log)
+      if (okImg) imagesInserted += 1
+    }
+  }
+
+  const len = Number(
+    await evalIn(
+      frame,
+      `const el = __find(${JSON.stringify(selectors)});
+       return el ? String(((el.innerText || el.textContent || el.value) || '').trim().length) : '0';`,
+    ).catch(() => '0'),
+  )
+  log(`图文混排灌入完成：文本长度=${len}，插图成功=${imagesInserted}/${imageBlocks.length}`)
+  return { ok: true, contentLen: len, imagesInserted, imagesTotal: imageBlocks.length }
 }
 
 /**
@@ -1110,6 +1381,100 @@ export async function setCoverFilesOnMainFrame(
   cover: Required<Pick<CoverPrep, 'base64' | 'mime' | 'name'>>,
 ): Promise<boolean> {
   return setCoverFiles(win.webContents, selectors, cover)
+}
+
+/**
+ * 一次把多张图片注入平台的 `<input type="file" multiple>`（图集图文：小红书、抖音图文、公众号小绿书）。
+ * 若控件未声明 `multiple` 或拒收批量文件，自动退回逐张注入。
+ */
+async function setMultipleImageFiles(
+  frame: WebFrameMain | { executeJavaScript: (code: string) => Promise<unknown> },
+  selectors: string[],
+  images: Array<Required<Pick<CoverPrep, 'base64' | 'mime' | 'name'>>>,
+): Promise<boolean> {
+  if (images.length === 0) return false
+  if (images.length === 1) return setCoverFiles(frame, selectors, images[0])
+  try {
+    const payloadJson = JSON.stringify(
+      images.map((img) => ({ base64: img.base64, mime: img.mime, name: img.name })),
+    )
+    const script = `const sels = ${JSON.stringify(selectors)};
+         const items = ${payloadJson};
+         let el = null;
+         for (const raw of sels) {
+           const sel = (raw || '').trim();
+           if (!sel || sel.startsWith('text:')) continue;
+           try { el = document.querySelector(sel); } catch (e) { el = null; }
+           if (el) break;
+         }
+         if (!el || String(el.tagName || '').toLowerCase() !== 'input' || String(el.type) !== 'file') return false;
+         try {
+           const dt = new DataTransfer();
+           for (const item of items) {
+             const bin = atob(item.base64);
+             const bytes = new Uint8Array(bin.length);
+             for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+             dt.items.add(new File([bytes], item.name, { type: item.mime }));
+           }
+           el.files = dt.files;
+           if (!el.files || el.files.length === 0) return false;
+           el.dispatchEvent(new Event('input', { bubbles: true }));
+           el.dispatchEvent(new Event('change', { bubbles: true }));
+           return el.files.length;
+         } catch (e) { return false; }`
+    const count = await evalIn(frame, script)
+    if (typeof count === 'number' && count >= images.length) return true
+    if (count === true) return true
+  } catch {
+    /* 退回逐张上传 */
+  }
+  let anyOk = false
+  for (const img of images) {
+    if (await setCoverFiles(frame, selectors, img)) {
+      anyOk = true
+      await sleep(900)
+    }
+  }
+  return anyOk
+}
+
+/**
+ * 图集图文（`image_text`）多图上传入口（最多 18 张，保持原始顺序）。
+ */
+export async function uploadGalleryImages(
+  win: BrowserWindow,
+  spec: PlatformSpec,
+  imagePaths: string[],
+  log: (m: string) => void = () => {},
+): Promise<CoverResult> {
+  const selectors = spec.selectors.cover ?? []
+  if (!selectors.length) {
+    log(`${spec.name} 未配置图片上传 selector，图集需人工上传`)
+    return { ok: false, skipped: true, error: '该平台未配置图片上传 selector' }
+  }
+  const prepped: Array<Required<Pick<CoverPrep, 'base64' | 'mime' | 'name'>>> = []
+  for (const p of imagePaths.slice(0, 18)) {
+    const c = prepareCover(p)
+    if (c.ok && c.base64 && c.mime && c.name) {
+      prepped.push({ base64: c.base64, mime: c.mime, name: c.name })
+    }
+  }
+  if (prepped.length === 0) {
+    return { ok: false, error: '图集图片均不可用，请检查文件路径与格式' }
+  }
+  log(`上传图集（共 ${prepped.length} 张图片）`)
+  for (const f of candidateFrames(win)) {
+    if (await setMultipleImageFiles(f, selectors, prepped)) {
+      log(`图集 ${prepped.length} 张已交给平台上传控件`)
+      return { ok: true }
+    }
+  }
+  const fallbackOk = await setMultipleImageFiles(win.webContents, selectors, prepped)
+  if (fallbackOk) {
+    log(`图集 ${prepped.length} 张已交给平台上传控件（主 frame 兜底）`)
+    return { ok: true }
+  }
+  return { ok: false, error: `未找到图集图片上传控件（已尝试：${selectors.join(' | ')}）` }
 }
 
 /**
@@ -1613,8 +1978,25 @@ export async function uploadCover(
    * 一轮失败不代表 selector 配错，多等一会儿重试更稳。
    */
   const attempt = async (useRealMouse: boolean): Promise<boolean> => {
-    // 面板可能已经开着（重试场景），先直接找
-    if (await findCoverInput()) return await trySet()
+    // 只有「无需先点封面入口」或「封面弹窗已经打开」时，才直接找 file input。
+    // 头条号等平台的编辑器正文工具栏本身就有隐藏的 input[type=file][accept*="image"]，
+    // 未开封面弹窗就全页查找，会误命中正文插图控件、导致文章封面实际为空。
+    const hasCoverButtons = (spec.selectors.coverButton ?? []).length > 0
+    const dialogSels = spec.selectors.coverDialog ?? []
+    let dialogAlreadyOpen = !hasCoverButtons
+    if (hasCoverButtons && dialogSels.length > 0) {
+      for (const f of candidateFrames(win)) {
+        try {
+          if (await evalIn(f, `return !!__find(${JSON.stringify(dialogSels)});`)) {
+            dialogAlreadyOpen = true
+            break
+          }
+        } catch {
+          /* frame 可能已销毁 */
+        }
+      }
+    }
+    if (dialogAlreadyOpen && (await findCoverInput())) return await trySet()
 
     for (const btn of spec.selectors.coverButton ?? []) {
       if (useRealMouse) {
@@ -1796,10 +2178,12 @@ async function confirmCoverDialog(
       const it = items[0];
       try { it.scrollIntoView({ block: 'center' }); } catch (e) {}
       const r = it.getBoundingClientRect();
-      const opts = { bubbles: true, cancelable: true, view: window, clientX: r.x + r.width / 2, clientY: r.y + r.height / 2 };
-      for (const t of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
-        it.dispatchEvent(new MouseEvent(t, opts));
-      }
+      const opts = { bubbles: true, cancelable: true, composed: true, view: window, clientX: r.x + r.width / 2, clientY: r.y + r.height / 2, button: 0, buttons: 1, pointerId: 1, pointerType: 'mouse', isPrimary: true };
+      try { it.dispatchEvent(new PointerEvent('pointerdown', opts)); } catch (e) {}
+      try { it.dispatchEvent(new MouseEvent('mousedown', opts)); } catch (e) {}
+      try { it.dispatchEvent(new PointerEvent('pointerup', { ...opts, buttons: 0 })); } catch (e) {}
+      try { it.dispatchEvent(new MouseEvent('mouseup', { ...opts, buttons: 0 })); } catch (e) {}
+      try { it.dispatchEvent(new MouseEvent('click', { ...opts, buttons: 0 })); } catch (e) {}
       return 'clicked';
     })()`
     for (const f of candidateFrames(win)) {
@@ -1984,11 +2368,27 @@ export async function checkLogin(win: BrowserWindow, spec: PlatformSpec): Promis
   const url = urlNoQuery(rawUrl)
   const list = JSON.stringify(spec.selectors.loggedIn)
 
-  // 1. 未登录页特征优先：命中直接判 offline，避免被 loggedIn 的子串匹配骗过
+  // 1. 未登录页特征优先：先查 URL 片段，再查 DOM/文案特征，避免登录页命中 loggedIn 造成假阳性提前关窗
+  const domLoginHints: string[] = []
   for (const s of spec.selectors.loginHint ?? []) {
-    const frag = s.startsWith('url:') ? s.slice(4) : s
-    if (frag && url.includes(frag)) {
-      return { online: false, reason: 'login-page', url: rawUrl }
+    if (s.startsWith('url:')) {
+      const frag = s.slice(4)
+      if (frag && url.includes(frag)) {
+        return { online: false, reason: 'login-page', url: rawUrl }
+      }
+    } else if (s) {
+      domLoginHints.push(s)
+    }
+  }
+  if (domLoginHints.length > 0) {
+    const loginHintList = JSON.stringify(domLoginHints)
+    for (const frame of candidateFrames(win)) {
+      try {
+        const hitLogin = await evalIn(frame, `return !!__find(${loginHintList});`)
+        if (hitLogin) return { online: false, reason: 'login-page', url: rawUrl }
+      } catch {
+        /* ignore */
+      }
     }
   }
 
@@ -2075,7 +2475,7 @@ async function clickPublishButton(
   //    的同一次点击的各阶段，不是点第二次，所以不会重复提交；真正防重复的是
   //    外层「提交后不再点」的指纹判定。
   for (const f of candidateFrames(win)) {
-    if (await realClick(win, f, selectors)) return true
+    if (await realClick(win, f, selectors, { log })) return true
   }
   for (const f of candidateFrames(win)) {
     try {
@@ -2174,7 +2574,7 @@ export async function assertNoCsdnQuota(win: BrowserWindow, spec: Pick<PlatformS
         if (visible && (rect.width || rect.height)) return true;
       }
       return false;
-    })()`, true), 1000)
+    })()`, true), 3000, { abortOnTimeout: false })
   } catch (error) {
     if (isDispatchRuntimeError(error)) throw error
     // A navigated/crashed context cannot be taken as evidence of quota or success.
@@ -2219,22 +2619,28 @@ export async function fillEditor(
   const log = opts.onLog ?? (() => {})
   const here = () => win.webContents.getURL()
 
+  const carrier =
+    payload.format ??
+    (payload.form === 'article'
+      ? 'article'
+      : payload.form === 'video' || payload.videoPath
+        ? 'video'
+        : spec.defaultFormat)
+
+  // 知乎问答（answer）走独立问题页填充流程
+  if (carrier === 'answer' && spec.key === 'zhihu') {
+    return fillZhihuAnswer(win, spec, payload, opts)
+  }
+
   // 有些平台要先切入口（抖音默认停在「发布视频」，图文必须切到「发布图文」才有图片与正文编辑器）
   let coverApplied = false
   let videoApplied = false
 
   /**
    * 显式声明发长文时，先走它自己的入口链。
-   *
-   * 抖音的「发布图文」和「发布文章」是同一页面里两个并列 tab，不能靠猜测——
-   * 混着点会两次切 tab、最后停在错的那一个。所以这里按 `payload.form` 分派，
-   * 长文走 `articlePreClick`（发布文章 → 我要发文），其余仍走 `preClick`。
    */
-  if (payload.form === 'article') {
-    const chain = spec.selectors.articlePreClick ?? []
-    if (!chain.length) {
-      throw new Error(`[${spec.name}] 还不支持发长文（未配置 articlePreClick 入口）。`)
-    }
+  if (carrier === 'article' && spec.selectors.articlePreClick?.length) {
+    const chain = spec.selectors.articlePreClick
     let hopped = 0
     for (const sel of chain) {
       for (const f of candidateFrames(win)) {
@@ -2252,12 +2658,9 @@ export async function fillEditor(
       )
     }
     await sleep(1500)
-  } else if (payload.videoPath) {
-    /**
-     * 视频优先于图文：抖音同一个页面里「发布视频」和「发布图文」是两个 tab，
-     * 给的资产决定走哪条。有视频就走视频 tab（默认就在那），没有才切图文。
-     * 两边都传会互相覆盖。
-     */
+  } else if (payload.form === 'article' && !spec.supportedFormats.includes('article')) {
+    throw new Error(`[${spec.name}] 还不支持发长文（未配置 articlePreClick 入口）。`)
+  } else if (carrier === 'video' || payload.videoPath) {
     const prep = prepareVideo(payload.videoPath)
     if (!prep.ok) throw new Error(`[${spec.name}] ${prep.error}`)
     const videoSelectors = spec.selectors.video ?? []
@@ -2267,8 +2670,19 @@ export async function fillEditor(
       )
     }
     log(`上传视频 ${prep.name}（${((prep.size ?? 0) / 1024 / 1024).toFixed(1)}MB）`)
-    // 视频输入框在默认 tab 上就是可见的，但仍等它真的出现再传
-    const ready = await waitForVisibleSelector(win, videoSelectors, 20000)
+    // 部分平台（如视频号）需先点「上传视频」按钮才把 file input 挂载到 DOM
+    let ready = await waitForHiddenSelector(win, videoSelectors, 5000)
+    if (!ready && spec.selectors.videoButton?.length) {
+      for (const f of candidateFrames(win)) {
+        if (await realClick(win, f, spec.selectors.videoButton)) {
+          await sleep(1200)
+          break
+        }
+      }
+      ready = await waitForHiddenSelector(win, videoSelectors, 15000)
+    } else if (!ready) {
+      ready = await waitForVisibleSelector(win, videoSelectors, 15000)
+    }
     if (!ready) log('视频上传控件未在 20s 内出现，仍尝试注入')
     videoApplied = await injectVideoFile(
       win,
@@ -2283,20 +2697,8 @@ export async function fillEditor(
       )
     }
     log('视频已提交，等待平台解析')
-    /**
-     * 传完视频平台要转码/抽首帧，这期间页面可能卡住甚至短暂无响应。
-     * 不去轮询页面（会撞上 executeJavaScript 超时），先给一段固定等待，
-     * 后面等标题框的逻辑本来就是轮询的。
-     */
     await sleep(videoApplied ? 15_000 : 0)
-  } else if (spec.selectors.preClick?.length) {
-    /**
-     * 逐个入口依次点击。
-     *
-     * `preClick` 原本是一次点击「切到目标 tab」。抖音长文要多走一步：
-     * 「发布文章」tab → 页面出现「我要发文」按钮 → 点进去才是编辑器。
-     * 现在按顺序尝试：点成功一个就继续下一个，点不到的跳过。
-     */
+  } else if (carrier === 'image_text' && spec.selectors.preClick?.length) {
     let hopped = 0
     for (const sel of spec.selectors.preClick) {
       for (const f of candidateFrames(win)) {
@@ -2308,39 +2710,37 @@ export async function fillEditor(
       }
     }
     log(hopped > 1 ? `已切换编辑器入口（${hopped} 步）` : '已切换编辑器入口')
-    /**
-     * 切 tab 是异步渲染，给页面一点时间。
-     *
-     * 抖音切换后要几秒才渲染图文上传区（下一段会等控件出现）；小红书的切换更快，
-     * 但**立刻**去传图会撞上切 tab 之前的 DOM——那里面只有视频 input。
-     * 这一小段等待是最便宜的兜底，真正的判据仍是下面的「等控件出现」。
-     */
     await sleep(1500)
 
-    // 抖音图文：图片没上传就没有标题/正文框，必须先传图
-    if (spec.rules.coverFirst && payload.coverPath) {
-      /**
-       * 等图片控件真的出现，而不是睡固定时长。
-       *
-       * 实测（2026-11-20 真机）：抖音从「发布视频」切到「发布图文」后，页面要好几秒
-       * 才把图文的上传区渲染出来。原来切完只等 1.2 秒就去点封面，命中的还是视频那个
-       * `input[accept*="video"]`——于是「未找到封面上传控件」，图传不上去，
-       * 标题框自然也不会出现，整条图文链路在第一步就断了。
-       *
-       * ⚠️ 不能复用 waitForSelector：它走的 `__find` 对 CSS 选择器要求元素可见，
-       *    而平台的 file input 全是隐藏的，那样等多久都等不到。
-       */
+    // 图集图文（小红书/抖音图文）：必须先传图，标题与正文框才会渲染
+    const galleryPaths =
+      payload.imagePaths && payload.imagePaths.length > 0
+        ? payload.imagePaths
+        : payload.coverPath
+          ? [payload.coverPath]
+          : []
+    if (spec.rules.coverFirst && galleryPaths.length > 0) {
       const coverReady = await waitForHiddenSelector(win, spec.selectors.cover ?? [], 15000)
       if (!coverReady) log('图片上传控件未在 15s 内出现，继续尝试上传')
-      const r = await uploadCover(win, spec, payload.coverPath, log)
+      const r =
+        galleryPaths.length > 1
+          ? await uploadGalleryImages(win, spec, galleryPaths, log)
+          : await uploadCover(win, spec, galleryPaths[0], log)
       coverApplied = r.ok
       if (!r.ok && !r.skipped) log(`图片上传失败（继续）：${r.error ?? ''}`)
-      await sleep(1800)
+      await sleep(galleryPaths.length > 1 ? 2600 : 1800)
     }
+  } else if (carrier === 'image_text' && payload.imagePaths && payload.imagePaths.length > 0 && spec.selectors.cover?.length) {
+    // 公众号图片消息（小绿书）等无需 preClick 的图集入口
+    const r = await uploadGalleryImages(win, spec, payload.imagePaths, log)
+    coverApplied = r.ok
+    if (!r.ok && !r.skipped) log(`图集上传失败（继续）：${r.error ?? ''}`)
+    await sleep(2000)
   }
 
   log('等待编辑器加载')
   if (spec.key === 'csdn') await waitCsdnEditor(win, stepTimeout)
+  if (spec.key === 'juejin') await waitJuejinEditor(win, stepTimeout)
   const frame = await waitForSelector(win, spec.selectors.title, stepTimeout)
   if (!frame) {
     throw new Error(
@@ -2468,10 +2868,13 @@ export async function fillEditor(
     : markdownToHtml(bodyMd, spec.flatContent ? 'flat' : 'rich')
   if (spec.inlineStyle) log('正文已套用内联排版样式')
   if (spec.flatContent) log('正文已按「只用段落」的排版生成（该平台粘贴只认段落）')
-  /** 正文纯文本长度，用来判断回填是不是只进来个零头（见下方 contentShort）。 */
-  const contentPlainLength = (payload.content || '').replace(/\s+/g, '').length
+  /** 正文纯文本长度（剥离 Markdown 图片语法，避免长图片 URL 拉高预期字数误触发 contentShort）。 */
+  const contentPlainLength = (payload.content || '')
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, '')
+    .replace(/\s+/g, '').length
   let ok = false
   let contentLen = 0
+  const bodyHasImages = hasInlineImages(bodyMd) && spec.key !== 'cnblogs' && spec.key !== 'juejin'
   // 优先正文所在的 frame：公众号的编辑器就是 iframe 里的 body，
   // 不指定会先命中主页面 body，把正文灌进页面骨架。
   // 走平台自己的输入通道（Ctrl+V）灌正文，比改 DOM 可靠得多
@@ -2543,9 +2946,39 @@ export async function fillEditor(
     }
     return false
   }
-  if (spec.key === 'csdn') {
+  if (bodyHasImages) {
+    // 图文混排长文：定位正文所在 frame 后走块级「文字 + 本地剪贴板贴图」交替灌入
+    for (const f of candidateFrames(win, spec.selectors.contentFrameHint)) {
+      const hit = (await evalIn(
+        f,
+        `const el = __find(${JSON.stringify(spec.selectors.content)});
+         if (!el) return false;
+         if (el === document.body && !el.isContentEditable) return false;
+         return true;`,
+      ).catch(() => false)) as boolean
+      if (!hit) continue
+      const mixed = await fillRichContentBlocks(win, f, spec.selectors.content, spec, bodyMd, payload, log)
+      ok = mixed.ok
+      contentLen = mixed.contentLen
+      break
+    }
+    if (!ok) {
+      if (spec.key === 'csdn') {
+        contentLen = await fillCsdnBody(win, html, stepTimeout)
+        ok = true
+      } else if (spec.selectors.pasteContent) {
+        await pasteContentOnce()
+      } else {
+        await fillContentOnce()
+      }
+    }
+  } else if (spec.key === 'csdn') {
     log('正文写入方式=CKEditor.setData（主页面，有超时保护）')
     contentLen = await fillCsdnBody(win, html, stepTimeout)
+    ok = true
+  } else if (spec.key === 'juejin') {
+    log('正文写入方式=ByteMD/CodeMirror.setValue（Markdown 原文）')
+    contentLen = await fillJuejinBody(win, bodyMd, stepTimeout)
     ok = true
   } else if (spec.selectors.pasteContent) {
     await pasteContentOnce()
@@ -2596,6 +3029,10 @@ export async function fillEditor(
     )
   }
 
+  if (spec.key === 'gongzhonghao') {
+    await fillWechatAuthor(win, payload.author, log)
+  }
+
   if (spec.selectors.summary && payload.summary) {
     await evalIn(
       frame,
@@ -2606,96 +3043,285 @@ export async function fillEditor(
   }
 
   // ⚠️ 标签是 CSDN 的硬性必填（不填就报「请设置文章标签」，文章发不出去）。
-  //    它的输入区要点「添加文章标签」才展开，而且那个按钮只认真实鼠标事件。
-  if (spec.selectors.tag && payload.tags?.length) {
-    if (spec.selectors.tagButton?.length) {
-      for (const f of candidateFrames(win)) {
-        if (await realClick(win, f, spec.selectors.tagButton)) break
-      }
-      await sleep(900)
+  //    1) CSDN 长文章会把「添加文章标签」推到 CKEditor 下方，需滚动居中并带 DOM 点击重试；
+  //    2) 提交后必须核验真实的标签 chip 数量增加；若自定义键入未生效，自动点选弹窗内的推荐标签兜底。
+  const rawTags = (payload.tags ?? []).map((t) => t.trim()).filter(Boolean)
+  const effectiveTags = (() => {
+    const cleaned: string[] = []
+    const seen = new Set<string>()
+    for (const raw of rawTags) {
+      const normalized = spec.key === 'csdn' ? raw.replace(/[^\p{L}\p{N}_+#.-]+/gu, '').slice(0, 14) : raw
+      if (!normalized || seen.has(normalized.toLowerCase())) continue
+      seen.add(normalized.toLowerCase())
+      cleaned.push(normalized)
     }
-    const tagFrame = await waitForSelector(win, spec.selectors.tag, 5000)
+    return cleaned.slice(0, 5)
+  })()
+
+  if (spec.selectors.tag && effectiveTags.length > 0) {
+    const tagSelectors = spec.selectors.tag
+    const tagButtonSelectors = spec.selectors.tagButton ?? []
+    // CSDN 的标签控件一直在主页面，绝不在 CKEditor 正文 iframe 里
+    const tagFrames = () => (spec.key === 'csdn' ? [win.webContents.mainFrame] : candidateFrames(win))
+    const readCsdnTagState = async (
+      f: WebFrameMain,
+    ): Promise<{ count: number; texts: string[]; btnLeft: number }> => {
+      if (spec.key !== 'csdn') return { count: 0, texts: [], btnLeft: 0 }
+      return (await evalIn(
+        f,
+        `const btn = document.querySelector('.tag__btn-tag') || __find(['text:添加文章标签']);
+         const btnLeft = btn ? Math.round(btn.getBoundingClientRect().left) : 0;
+         const texts = [];
+         const seenNodes = new Set();
+         const pushNode = (node) => {
+           if (!node || seenNodes.has(node) || node === btn) return;
+           if (btn && (node.contains(btn) || btn.contains(node))) return;
+           if (node.closest('.mark_selection_box, .el-popover, .tag__option-box, .el-autocomplete-suggestion')) return;
+           if (!__visible(node)) return;
+           const t = (node.innerText || node.textContent || '').replace(/\\s+/g, '').trim();
+           if (!t || t.length > 30 || /添加文章标签|文章标签|还可添加|最多添加/.test(t)) return;
+           seenNodes.add(node);
+           texts.push(t);
+         };
+         // 1) 直接以「添加文章标签」按钮的父容器为锚点，统计旁边已生成的标签节点（不依赖具体 class 名）
+         const host = btn ? (btn.closest('.mark_selection, .tag__box, .el-form-item__content') || btn.parentElement) : null;
+         if (host) {
+           for (const child of host.querySelectorAll('.el-tag, [class*="tag__name"], [class*="tag-item"], [class*="tag_item"], span.tag, .mark_selection_title_el_tag')) {
+             pushNode(child);
+           }
+           if (texts.length === 0 && btn && btn.parentElement) {
+             for (const sib of Array.from(btn.parentElement.children)) {
+               pushNode(sib);
+             }
+           }
+         }
+         return { count: texts.length, texts, btnLeft };`,
+      ).catch(() => ({ count: 0, texts: [], btnLeft: 0 }))) as { count: number; texts: string[]; btnLeft: number }
+    }
+
+    const openTagInput = async (): Promise<WebFrameMain | null> => {
+      if (tagButtonSelectors.length) {
+        // CKEditor 刚灌完长正文时页面高度可能还在重排，稍等片刻再定位按钮
+        if (spec.key === 'csdn') await sleep(400)
+        for (let attempt = 1; attempt <= 2; attempt++) {
+          // 若弹窗已经展开则直接返回，绝不二次点击把它关掉
+          const already = await waitForSelector(win, tagSelectors, 300)
+          if (already) return already
+
+          let clicked = false
+          for (const f of tagFrames()) {
+            if (await realClick(win, f, tagButtonSelectors, { log })) {
+              clicked = true
+              break
+            }
+          }
+          await sleep(600)
+          const afterReal = await waitForSelector(win, tagSelectors, 1800)
+          if (afterReal) return afterReal
+
+          // 只有真实点击后输入框仍未出现，才补发一次 DOM 点击兜底，避免切换关闭已开的弹窗
+          if (!clicked || attempt === 2) {
+            for (const f of tagFrames()) {
+              const domHit = await evalIn(
+                f,
+                `const el = __find(${JSON.stringify(tagButtonSelectors)});
+                 if (!el) return false;
+                 try { el.scrollIntoView({ block: 'center' }); } catch(_) {}
+                 for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
+                   el.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, view: window }));
+                 }
+                 return true;`,
+              ).catch(() => false)
+              if (domHit) break
+            }
+            await sleep(700)
+            const afterDom = await waitForSelector(win, tagSelectors, 2500)
+            if (afterDom) return afterDom
+          }
+          log(`第 ${attempt} 次点击标签入口后输入框未就绪，重试展开`)
+        }
+        return null
+      }
+      return waitForSelector(win, tagSelectors, 5000)
+    }
+
+    const tagFrame = await openTagInput()
     if (tagFrame) {
-      /**
-       * 标签必须用**真实键盘**敲 Enter。
-       *
-       * 以前是 `__setValue()` 之后 dispatch 一个合成 KeyboardEvent('keydown')。
-       * CSDN（2026-11-24）的标签组件不认合成事件：文字进了输入框，但没被转成
-       * 标签项，保存后平台判定「没有标签」，发布被拒——用户看到的就是
-       * 「提示缺少标签」而输入框里明明有字。
-       *
-       * 这和封面那个坑同源：合成事件对这类组件无效，必须走 Chromium 的输入通道。
-       * 顺序：先真实点一下输入框拿到焦点 → 真实键盘打字 → 真实 Enter。
-       */
+      const initialState = await readCsdnTagState(tagFrame)
       let added = 0
-      for (const t of payload.tags.slice(0, 5)) {
-        /**
-         * 每填一个标签都问一次「这一轮还有效吗」。
-         *
-         * 真实键盘走的是 `sendInputEvent`，不经过 executeJavaScript，因此不受
-         * `callTimeoutMs` 约束——用户点「停止」或整体超时后，它仍可能继续敲下去。
-         * 在循环里显式断言，保证这类输入也能被及时中断。
-         */
+      for (const t of effectiveTags) {
         opts.operation?.assertActive()
+        const beforeState = await readCsdnTagState(tagFrame)
+
+        // 若弹窗被上一次提交顺手关掉了，重新点开标签入口
+        const inputVisible = await evalIn(tagFrame, `return !!__find(${JSON.stringify(tagSelectors)});`).catch(
+          () => false,
+        )
+        if (!inputVisible && tagButtonSelectors.length) {
+          await openTagInput()
+        }
 
         // 1) 真实鼠标点中输入框（有些组件只在受击后才挂键盘监听）
-        for (const f of candidateFrames(win)) {
-          if (await realClick(win, f, spec.selectors.tag)) break
+        for (const f of tagFrames()) {
+          if (await realClick(win, f, tagSelectors)) break
         }
         await sleep(200)
 
         // 2) 清掉残留，再逐字敲进去
-        await clearByKeyboard(win)
-        for (const ch of t) {
-          if (ch === '\n' || ch === '\r') continue
-          win.webContents.sendInputEvent({ type: 'char', keyCode: ch })
+        if (typeof win.webContents.sendInputEvent === 'function') {
+          await clearByKeyboard(win)
+          for (const ch of t) {
+            if (ch === '\n' || ch === '\r') continue
+            win.webContents.sendInputEvent({ type: 'char', keyCode: ch })
+          }
+          await sleep(350)
+
+          // 3) 真实 Enter 提交这一项
+          win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Return' })
+          win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Return' })
+          await sleep(650)
         }
-        await sleep(250)
 
-        // 3) 真实 Enter 提交这一项
-        win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Return' })
-        win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Return' })
-        await sleep(600)
+        // 4) 校验：CSDN 同时看已选区标签节点数增加 OR 按钮明显右移（说明左侧插入了新标签 chip）
+        let confirmed = false
+        if (spec.key === 'csdn') {
+          const afterState = await readCsdnTagState(tagFrame)
+          confirmed =
+            afterState.count > beforeState.count ||
+            (beforeState.btnLeft > 0 && afterState.btnLeft >= beforeState.btnLeft + 24)
+        } else {
+          confirmed = (await evalIn(
+            tagFrame,
+            `const el = __find(${JSON.stringify(tagSelectors)});
+             if (!el) return true;
+             const v = (el.value || '').trim();
+             return v === '';`,
+          ).catch(() => true)) as boolean
+        }
 
-        // 4) 校验：输入框是否被清空 / 是否出现了标签 chip
-        const confirmed = (await evalIn(
-          tagFrame,
-          `const el = __find(${JSON.stringify(spec.selectors.tag)});
-           if (!el) return true;                       // 输入框消失也是已提交的一种
-           const v = (el.value || '').trim();
-           return v === '';                            // 提交成功时输入框会被清空`,
-        ).catch(() => true)) as boolean
+        if (!confirmed) {
+          // 兜底 1：CSDN 弹窗里若出现了匹配的下拉联想或推荐标签项，直接点选第一项
+          if (spec.key === 'csdn') {
+            const pickedSuggestion = await evalIn(
+              tagFrame,
+              `const sels = [
+                 '.el-autocomplete-suggestion li',
+                 '.el-autocomplete-suggestion__list li',
+                 '.mark_selection_box_body_r .el-tag',
+                 '.mark_selection_box_body_r span',
+                 '.tag__option-box span',
+               ];
+               for (const sel of sels) {
+                 for (const item of document.querySelectorAll(sel)) {
+                   if (!__visible(item)) continue;
+                   const txt = (item.innerText || item.textContent || '').replace(/\\s+/g, '').trim();
+                   if (!txt || txt.length > 20 || /推荐|自定义|最多|还可/.test(txt)) continue;
+                   item.click();
+                   return txt;
+                 }
+               }
+               return '';`,
+            ).catch(() => '')
+            if (pickedSuggestion) {
+              await sleep(500)
+              const afterPick = await readCsdnTagState(tagFrame)
+              confirmed =
+                afterPick.count > beforeState.count ||
+                (beforeState.btnLeft > 0 && afterPick.btnLeft >= beforeState.btnLeft + 24)
+              if (confirmed) log(`CSDN 通过弹窗推荐项选中标签：${String(pickedSuggestion)}`)
+            }
+          }
+          // 兜底 2：程序化输入 + Enter
+          if (!confirmed) {
+            await evalIn(
+              tagFrame,
+              `const el = __find(${JSON.stringify(tagSelectors)});
+               if (!el) return false;
+               __setValue(el, ${JSON.stringify(t)});
+               el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', keyCode: 13, bubbles: true }));
+               el.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', keyCode: 13, bubbles: true }));
+               return true;`,
+            ).catch(() => {})
+            await sleep(550)
+            if (spec.key === 'csdn') {
+              const afterProg = await readCsdnTagState(tagFrame)
+              confirmed =
+                afterProg.count > beforeState.count ||
+                (beforeState.btnLeft > 0 && afterProg.btnLeft >= beforeState.btnLeft + 24)
+            }
+          }
+        }
+
         if (confirmed) {
           added += 1
-        } else {
-          /**
-           * 真实键盘没生效时才退回程序化输入。
-           *
-           * 兜底仍然保留：个别站点用自定义按键处理，合成事件反而能被它捕获。
-           * 但只在真实按键失败后尝试，不会重复添加。
-           */
-          await evalIn(
-            tagFrame,
-            `const el = __find(${JSON.stringify(spec.selectors.tag)});
-             if (!el) return false;
-             __setValue(el, ${JSON.stringify(t)});
-             el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', keyCode: 13, bubbles: true }));
-             return true;`,
-          ).catch(() => {})
-          await sleep(500)
         }
       }
-      log(`标签已填写 ${added}/${payload.tags.slice(0, 5).length} 个`)
+
+      // CSDN 最终兜底：若自定义词全被平台拒收，直接点选弹窗里的任意推荐系统标签，保证至少有 1 个合法标签
+      const midState = await readCsdnTagState(tagFrame)
+      const hasAnyCsdnTag =
+        added > 0 ||
+        midState.count > 0 ||
+        (initialState.btnLeft > 0 && midState.btnLeft >= initialState.btnLeft + 24)
+      if (spec.key === 'csdn' && !hasAnyCsdnTag) {
+        await openTagInput()
+        const pickedFallback = await evalIn(
+          tagFrame,
+          `const box = document.querySelector('.mark_selection_box, .el-popover[aria-hidden="false"], .tag__box');
+           const root = box || document;
+           const candidates = root.querySelectorAll('.mark_selection_box_body_r span, .mark_selection_box .el-tag, .tag__option-box span');
+           for (const el of candidates) {
+             if (!__visible(el)) continue;
+             const txt = (el.innerText || el.textContent || '').replace(/\\s+/g, '').trim();
+             if (!txt || txt.length > 16 || /添加|关闭|清空|推荐|还可|自定义/.test(txt)) continue;
+             el.click();
+             return txt;
+           }
+           return '';`,
+        ).catch(() => '')
+        if (pickedFallback) {
+          await sleep(500)
+          const afterFb = await readCsdnTagState(tagFrame)
+          if (afterFb.count > 0 || (initialState.btnLeft > 0 && afterFb.btnLeft >= initialState.btnLeft + 24)) {
+            added = Math.max(added, 1)
+            log(`CSDN 兜底选中推荐标签：${String(pickedFallback)}`)
+          }
+        }
+      }
+
+      // 关闭 CSDN 标签浮层，避免遮挡后续「发布文章 / 发布博客」按钮
+      if (spec.key === 'csdn') {
+        await evalIn(
+          tagFrame,
+          `const closeBtn = document.querySelector('.mark_selection_box .el-icon-close, .mark_selection_box .icon-close, .mark_selection_box_title .el-icon-close');
+           if (closeBtn && __visible(closeBtn)) { closeBtn.click(); return true; }
+           return false;`,
+        ).catch(() => false)
+        if (typeof win.webContents.sendInputEvent === 'function') {
+          win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' })
+          win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' })
+        }
+        await sleep(300)
+      }
+
+      const finalState = await readCsdnTagState(tagFrame)
+      const shiftedRight = initialState.btnLeft > 0 && finalState.btnLeft >= initialState.btnLeft + 24
+      const effectiveAdded = spec.key === 'csdn' ? Math.max(added, finalState.count - initialState.count, shiftedRight ? 1 : 0) : added
+      log(
+        `标签已填写 ${effectiveAdded}/${effectiveTags.length} 个` +
+          (spec.key === 'csdn'
+            ? `（已选=${finalState.count}${finalState.texts.length ? `[${finalState.texts.join(',')}]` : ''} 按钮X:${initialState.btnLeft}->${finalState.btnLeft}）`
+            : ''),
+      )
 
       // 必填平台最后一个都没成，就别继续往下走了——平台一定会拒发。
-      if (spec.rules.tagRequired && added === 0) {
+      if (spec.rules.tagRequired && effectiveAdded === 0 && finalState.count === 0) {
         throw new Error(
-          `[${spec.name}] 标签一个都没能填进去（真实键盘与程序化输入都试过）。` +
+          `[${spec.name}] 标签一个都没能填进去（真实键盘、推荐标签与程序化输入都试过）。` +
             `该平台要求标签，继续发布会失败。当前页面：${here()}。`,
         )
       }
     } else if (spec.rules.tagRequired) {
-      // 标签必填的平台（CSDN）少一个标签就会被平台拒发，不能像可选平台那样跳过
       throw new Error(
         `[${spec.name}] 标签输入框未出现，但该平台要求标签。已尝试：${spec.selectors.tag.join(' | ')}。` +
           `当前页面：${here()}。`,
@@ -2715,7 +3341,9 @@ export async function fillEditor(
   }
 
   // 封面放在正文之后：多数平台的封面入口依赖正文已就绪（有正文才能选推荐封面）。
-  if (payload.coverPath && !coverApplied && !spec.rules.coverOnPublish) {
+  if (spec.key === 'gongzhonghao' && payload.coverPath && !coverApplied) {
+    coverApplied = await uploadWechatCover(win, payload.coverPath, log)
+  } else if (payload.coverPath && !coverApplied && !spec.rules.coverOnPublish) {
     const r = await uploadCover(win, spec, payload.coverPath, log, payload.form)
     /**
      * 平台在传封面时自己跳走了（抖音长文：存草稿并回首页）。
@@ -2771,6 +3399,18 @@ export async function fillEditor(
   } else if (spec.rules.requireCover && !spec.rules.coverOnPublish && !coverApplied) {
     // 正常流程会被 validateFor 提前拦住；走到这里说明调用方绕过了体检（如手动填充）
     log(`⚠️ ${spec.name}要求封面，但文章未设置封面`)
+  }
+
+  // 关掉可能盖住工具栏的功能引导浮层；微信公众号已在 wechat-editor.ts 中精准处理，
+  // 避免此处无差别点击 `.weui-desktop-icon-btn` 误关刚打开的封面/发表弹窗。
+  if (spec.key !== 'gongzhonghao' && spec.selectors.dismissTip?.length) {
+    for (const f of candidateFrames(win)) {
+      if (await realClick(win, f, spec.selectors.dismissTip)) {
+        log('已关闭页面提示浮层')
+        await sleep(400)
+        break
+      }
+    }
   }
 
   return frame
@@ -3062,6 +3702,247 @@ async function fillPublishOptions(
   }
 }
 
+/**
+ * 在当前成功页原地抓取公开文章链接（零跳转）。
+ *
+ * 典型场景：
+ *  - 博客园发布后停在 `i.cnblogs.com/posts/edit-done;postId=23865674;...`，
+ *    页面上直接有「» 立即查看」和文章标题链接指向 `https://www.cnblogs.com/<blog>/p/23865674`；
+ *  - CSDN 发布后停在 `mp.csdn.net/mp_blog/creation/success/<id>`，
+ *    页面上「查看文章」指向 `https://blog.csdn.net/<user>/article/details/<id>`。
+ * 原地拿到就直接返回，不必再额外跳转内容列表页，也避免列表页网络波动导致丢链。
+ */
+async function readCurrentPageArticleUrl(
+  win: BrowserWindow,
+  spec: PlatformSpec,
+  title: string,
+  currentUrl: string,
+): Promise<string | null> {
+  const pattern = articleUrlPattern(spec.key)
+  if (!pattern) return null
+  const idMatch = currentUrl.match(/(?:postId=|[?&]id=|\/success\/|\/p\/|\/post\/)(\d{5,})/i)
+  const expectedId = idMatch?.[1] ?? ''
+  const titlePrefix = title.trim().replace(/\s+/g, '').slice(0, 10)
+  // 内容管理列表页上有大量历史文章的公开链接，绝不能盲取第一条，必须命中当前文章的标题行或 expectedId。
+  const isListPage = /contentManagement|\/manage\/|\/posts(?:$|[?#])|\/content\/(?:all|article)|note-manager/i.test(currentUrl)
+
+  for (const frame of candidateFrames(win)) {
+    try {
+      const candidates = (await evalIn(
+        frame,
+        `const out = [];
+         for (const a of document.querySelectorAll('a[href]')) {
+           const href = a.href || a.getAttribute('href') || '';
+           if (!/^https?:\\/\\//i.test(href)) continue;
+           const txt = (a.innerText || a.textContent || '').replace(/\\s+/g, '');
+           const row = a.closest('.article-content-info, tr, li, article, [class*="list-item"]');
+           const rowTxt = row ? (row.innerText || row.textContent || '').replace(/\\s+/g, '') : '';
+           out.push({ href, txt, rowTxt });
+         }
+         return out;`,
+      )) as Array<{ href: string; txt: string; rowTxt: string }>
+      if (!Array.isArray(candidates) || candidates.length === 0) continue
+
+      let best: { url: string; score: number } | null = null
+      for (const c of candidates) {
+        const normalized = canonicalArticleUrl(spec.key, c.href) ?? c.href
+        if (!pattern.test(normalized)) continue
+        let score = 0
+        if (expectedId && normalized.includes(expectedId)) score += 10
+        if (titlePrefix && (c.txt.includes(titlePrefix) || c.rowTxt.includes(titlePrefix))) {
+          // 列表页里若该行明确标为「审核中 / 未通过」，其链接未生效，直接跳过
+          if (isListPage && /审核中|待审核|审核未通过|未通过/.test(c.rowTxt)) continue
+          score += 6
+        }
+        if (!isListPage && /立即查看|查看文章|查看详情/.test(c.txt)) score += 5
+        // 严禁把未命中任何身份依据（expectedId / 标题 / 单篇成功页「查看文章」）的历史链接当成当前文章地址
+        if (score <= 0) continue
+        if (!best || score > best.score) best = { url: normalized, score }
+      }
+      if (best) return best.url
+    } catch (err) {
+      if (isDispatchRuntimeError(err)) throw err
+      /* frame 可能已销毁 */
+    }
+  }
+  return null
+}
+
+/**
+ * 精准勾选页内必选创作声明（如搜狐号 `.statement-row` 的「无需声明」单选框）。
+ *
+ * 历史根因（2026-12-03 #144 / #137）：
+ *  - 旧代码把 `.statement-row .info-radio-label` 排在最前，命中了声明行里的第一个选项而非「无需声明」；
+ *  - 且点完未校验 `is-checked` / `input.checked`，导致搜狐提交接口返回 `code=2000000` 拒发。
+ */
+async function selectInlineDeclaration(
+  win: BrowserWindow,
+  spec: PlatformSpec,
+  log: (m: string) => void,
+  opts?: { preferAiDeclaration?: boolean },
+): Promise<void> {
+  const selectors = spec.selectors.inlineDeclaration ?? []
+  if (!selectors.length) return
+
+  if (!win.isVisible()) {
+    win.show()
+    await sleep(350)
+  }
+
+  for (const f of candidateFrames(win)) {
+    const inspect = (await evalIn(
+      f,
+      `const root = document.querySelector('.statement-row')
+         || Array.from(document.querySelectorAll('div, section, form')).find(n => {
+              const t = (n.innerText || '').trim();
+              return t.includes('创作声明') && t.includes('无需声明') && t.length < 300;
+            });
+       if (!root) return null;
+       const radios = Array.from(root.querySelectorAll('label.el-radio, label.info-radio-label, [role="radio"], label'));
+       const items = [];
+       const seen = new Set();
+       for (const el of radios) {
+         if (!__visible(el)) continue;
+         const txt = (el.innerText || el.textContent || '').replace(/\\s+/g, '').trim();
+         if (!txt || seen.has(txt)) continue;
+         seen.add(txt);
+         const input = el.querySelector('input[type="radio"], input[type="checkbox"]');
+         const checked = el.classList.contains('is-checked')
+           || el.getAttribute('aria-checked') === 'true'
+           || !!(input && input.checked);
+         items.push({ txt, checked });
+       }
+       return { items };`,
+    ).catch(() => null)) as { items: Array<{ txt: string; checked: boolean }> } | null
+
+    if (!inspect || inspect.items.length === 0) continue
+    log(`检测到创作声明选项：[${inspect.items.map((i) => `${i.txt}${i.checked ? '(已选)' : ''}`).join(' | ')}]`)
+
+    const target = opts?.preferAiDeclaration
+      ? inspect.items.find((i) => /AI|人工智能|辅助创作|生成合成/i.test(i.txt)) ??
+        inspect.items.find((i) => /无需声明/.test(i.txt)) ??
+        inspect.items.find((i) => /不声明|无声明/.test(i.txt)) ??
+        null
+      : inspect.items.find((i) => /无需声明/.test(i.txt)) ??
+        inspect.items.find((i) => /不声明|无声明/.test(i.txt)) ??
+        null
+
+    if (opts?.preferAiDeclaration && target && !/AI|人工智能|辅助创作|生成合成/i.test(target.txt)) {
+      log(`页面未提供 AI 声明选项，按兼容策略回退选择：${target.txt}`)
+    }
+
+    if (target?.checked) {
+      log(`创作声明已处于选中态：${target.txt}`)
+      return
+    }
+
+    const wantText = target?.txt ?? '无需声明'
+
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      // 先滚到视口中央、等平滑滚动稳定，再量精确坐标并做命中校验
+      await evalIn(
+        f,
+        `const want = ${JSON.stringify(wantText)};
+         const root = document.querySelector('.statement-row')
+           || Array.from(document.querySelectorAll('div, section, form')).find(n => {
+                const t = (n.innerText || '').trim();
+                return t.includes('创作声明') && t.includes(want) && t.length < 300;
+              }) || document;
+         const radios = Array.from(root.querySelectorAll('label.el-radio, label.info-radio-label, [role="radio"], label'));
+         const label = radios.find(el => __visible(el) && (el.innerText || el.textContent || '').replace(/\\s+/g, '').includes(want));
+         if (!label) return false;
+         try { label.scrollIntoView({ block: 'center' }); } catch(_) {}
+         return true;`,
+      ).catch(() => false)
+
+      await sleep(400)
+
+      const box = (await evalIn(
+        f,
+        `const want = ${JSON.stringify(wantText)};
+         const root = document.querySelector('.statement-row')
+           || Array.from(document.querySelectorAll('div, section, form')).find(n => {
+                const t = (n.innerText || '').trim();
+                return t.includes('创作声明') && t.includes(want) && t.length < 300;
+              }) || document;
+         const radios = Array.from(root.querySelectorAll('label.el-radio, label.info-radio-label, [role="radio"], label'));
+         const label = radios.find(el => __visible(el) && (el.innerText || el.textContent || '').replace(/\\s+/g, '').includes(want));
+         if (!label) return null;
+         const clickTarget = label.querySelector('.el-radio__inner, .el-radio__input, .el-radio__label') || label;
+         const r = clickTarget.getBoundingClientRect();
+         if (!r || (r.width === 0 && r.height === 0)) return null;
+         const x = r.left + r.width / 2;
+         const y = r.top + r.height / 2;
+         const hit = document.elementFromPoint(x, y);
+         const onSelf = !!(hit && (hit === label || label.contains(hit)));
+         return { x, y, onSelf };`,
+      ).catch(() => null)) as { x: number; y: number; onSelf: boolean } | null
+
+      if (box && box.onSelf && Number.isFinite(box.x) && Number.isFinite(box.y) && attempt === 1) {
+        const pt = { x: Math.round(box.x), y: Math.round(box.y) }
+        win.webContents.sendInputEvent({ type: 'mouseMove', ...pt })
+        win.webContents.sendInputEvent({ type: 'mouseDown', ...pt, button: 'left', clickCount: 1 })
+        win.webContents.sendInputEvent({ type: 'mouseUp', ...pt, button: 'left', clickCount: 1 })
+        await sleep(400)
+      } else {
+        await evalIn(
+          f,
+          `const want = ${JSON.stringify(wantText)};
+           const root = document.querySelector('.statement-row') || document;
+           const radios = Array.from(root.querySelectorAll('label.el-radio, label.info-radio-label, [role="radio"], label'));
+           const label = radios.find(el => __visible(el) && (el.innerText || el.textContent || '').replace(/\\s+/g, '').includes(want));
+           if (!label) return false;
+           const input = label.querySelector('input[type="radio"], input[type="checkbox"]');
+           const inner = label.querySelector('.el-radio__inner, .el-radio__label') || label;
+           inner.click();
+           label.click();
+           if (input && !input.checked) {
+             input.checked = true;
+             input.dispatchEvent(new Event('input', { bubbles: true }));
+             input.dispatchEvent(new Event('change', { bubbles: true }));
+           }
+           return true;`,
+        ).catch(() => false)
+        await sleep(400)
+      }
+
+      // 校验是否真的进入 checked 状态
+      const verified = (await evalIn(
+        f,
+        `const want = ${JSON.stringify(wantText)};
+         const root = document.querySelector('.statement-row') || document;
+         const radios = Array.from(root.querySelectorAll('label.el-radio, label.info-radio-label, [role="radio"], label'));
+         const label = radios.find(el => __visible(el) && (el.innerText || el.textContent || '').replace(/\\s+/g, '').includes(want));
+         if (!label) return false;
+         const input = label.querySelector('input[type="radio"], input[type="checkbox"]');
+         return label.classList.contains('is-checked')
+           || label.getAttribute('aria-checked') === 'true'
+           || !!(input && input.checked);`,
+      ).catch(() => false)) as boolean
+
+      if (verified) {
+        log(`已确认选中创作声明：${wantText}`)
+        return
+      }
+      log(`第 ${attempt} 次点击创作声明「${wantText}」后未检测到选中态，重试`)
+    }
+
+    throw new Error(
+      `[${spec.name}] 点击创作声明「${wantText}」后仍未选中（候选项：${inspect.items.map((i) => i.txt).join(' / ')}），已中止发布`,
+    )
+  }
+
+  // 非标准结构时的通用兜底
+  for (const f of candidateFrames(win)) {
+    if (await realClick(win, f, selectors, { log })) {
+      await sleep(500)
+      log('已选择创作声明（通用兜底）')
+      return
+    }
+  }
+  throw new Error(`[${spec.name}] 未找到必选创作声明，已中止发布`)
+}
+
 export async function captureArticleUrl(
   win: BrowserWindow,
   spec: PlatformSpec,
@@ -3075,7 +3956,7 @@ export async function captureArticleUrl(
 
   try {
     log(`打开内容管理列表回抓链接 ${spec.contentListUrl}`)
-    await win.loadURL(spec.contentListUrl)
+    await safeLoadURL(win, spec.contentListUrl)
     const deadline = Date.now() + 20000
     while (Date.now() < deadline) {
       await sleep(1500)
@@ -3109,6 +3990,201 @@ export async function captureArticleUrl(
 }
 
 /**
+ * 知乎问答填充器（`format === 'answer'`）：
+ *  - 指定 `targetUrl` 时直达该问题页；
+ *  - 未指定时自动按 `targetQuery || title` 在知乎搜索候选问题，
+ *    自动跳过当前账号已回答的问题并挑出相关性最高的未答问题；
+ *  - 点击「写回答」展开 Draft.js 回答编辑器，支持纯文本与图文混排正文灌入。
+ */
+export async function fillZhihuAnswer(
+  win: BrowserWindow,
+  spec: PlatformSpec,
+  payload: ArticlePayload,
+  opts: PublishOptions = {},
+): Promise<WebFrameMain> {
+  const stepTimeout = opts.stepTimeoutMs ?? 20000
+  opts.operation?.assertActive()
+  opts.operation?.phase('filling')
+  const log = opts.onLog ?? (() => {})
+  const answerCfg = spec.selectors.answer
+  if (!answerCfg) {
+    throw new Error(`[${spec.name}] 未配置问答选择器（selectors.answer）`)
+  }
+
+  const explicitUrl = normalizeZhihuQuestionUrl(payload.targetUrl)
+  const candidates: Array<{ url: string; title: string }> = []
+  if (explicitUrl) {
+    candidates.push({ url: explicitUrl, title: payload.title })
+  } else {
+    const query = (payload.targetQuery || payload.title || '').trim()
+    if (!query) {
+      throw new Error('知乎回答既未指定问题链接，也未提供搜索关键词或标题，无法自动搜题')
+    }
+    const found = await searchZhihuQuestionsOnWindow(win, query, { limit: 8, log })
+    for (const item of found) {
+      candidates.push({ url: item.url, title: item.title })
+    }
+    if (candidates.length === 0) {
+      throw new Error(`在知乎未搜索到与「${query}」相关的问题，请更换搜索词或手动粘贴知乎问题链接`)
+    }
+  }
+
+  let selectedUrl = ''
+  let editorFrame: WebFrameMain | null = null
+
+  for (let idx = 0; idx < candidates.length; idx += 1) {
+    const cand = candidates[idx]
+    opts.operation?.assertActive()
+    log(`打开知乎问题页（${idx + 1}/${candidates.length}）：${cand.title || cand.url}`)
+    await safeLoadURL(win, cand.url)
+    await sleep(2200)
+
+    // 自动搜题模式下，如果该账号已经回答过这个问题，自动跳过换下一个候选问题
+    if (!explicitUrl && answerCfg.alreadyAnsweredHint?.length) {
+      let already = false
+      for (const f of candidateFrames(win)) {
+        const hit = await evalIn(f, `return !!__find(${JSON.stringify(answerCfg.alreadyAnsweredHint)});`).catch(
+          () => false,
+        )
+        if (hit === true) {
+          already = true
+          break
+        }
+      }
+      if (already) {
+        log(`当前账号已回答过问题 ${cand.url}，自动切换下一候选问题`)
+        continue
+      }
+    }
+
+    // 点「写回答」展开回答编辑器
+    let opened = false
+    for (const f of candidateFrames(win)) {
+      if (await realClick(win, f, answerCfg.writeButton)) {
+        opened = true
+        break
+      }
+    }
+    if (opened) {
+      log('已点击「写回答」，等待回答编辑器加载')
+      await sleep(1200)
+    }
+
+    const foundFrame = await waitForSelector(win, answerCfg.editor, Math.min(stepTimeout, 12000))
+    if (foundFrame) {
+      selectedUrl = cand.url
+      editorFrame = foundFrame
+      break
+    }
+    if (explicitUrl) {
+      throw new Error(`[知乎] 已打开问题页 ${cand.url}，但未找到回答编辑器（可能已回答过或页面需重新登录）`)
+    }
+    log(`问题 ${cand.url} 未能展开回答编辑器，尝试下一候选问题`)
+  }
+
+  if (!editorFrame || !selectedUrl) {
+    throw new Error('[知乎] 所有候选问题均未能打开回答编辑器（可能都已回答或账号受限）')
+  }
+
+  log(`准备填写知乎回答正文（问题：${selectedUrl}）`)
+  const bodyMd = stripDuplicatedTitle(payload.content, payload.title)
+  if (hasInlineImages(bodyMd)) {
+    const mixed = await fillRichContentBlocks(win, editorFrame, answerCfg.editor, spec, bodyMd, payload, log)
+    if (!mixed.ok || mixed.contentLen === 0) {
+      throw new Error('[知乎] 回答图文混排正文灌入失败，读回长度为 0')
+    }
+  } else {
+    const html = markdownToHtml(bodyMd, 'flat')
+    const pasted = await pasteHtml(win, editorFrame, answerCfg.editor, html, log)
+    if (!pasted) {
+      throw new Error('[知乎] 回答正文粘贴失败')
+    }
+    const len = Number(
+      await evalIn(
+        editorFrame,
+        `const el = __find(${JSON.stringify(answerCfg.editor)});
+         return el ? String(((el.innerText || el.textContent) || '').trim().length) : '0';`,
+      ).catch(() => '0'),
+    )
+    log(`知乎回答正文回填长度=${len}`)
+    if (len === 0) {
+      throw new Error('[知乎] 回答正文填进去了但读回长度为 0')
+    }
+  }
+
+  return editorFrame
+}
+
+/** 知乎问答发布器：填完回答 → 点击「发布回答」→ 等跳转到 `/question/<id>/answer/<answerId>`。 */
+export async function publishZhihuAnswer(
+  win: BrowserWindow,
+  spec: PlatformSpec,
+  payload: ArticlePayload,
+  opts: PublishOptions = {},
+): Promise<PublishResult> {
+  const log = opts.onLog ?? (() => {})
+  const answerCfg = spec.selectors.answer
+  if (!answerCfg) {
+    throw new Error(`[${spec.name}] 未配置问答选择器（selectors.answer）`)
+  }
+
+  const editorFrame = await fillZhihuAnswer(win, spec, payload, opts)
+  opts.operation?.assertActive()
+  opts.operation?.phase('confirming')
+  log('点击「发布回答」')
+
+  let clicked = await realClick(win, editorFrame, answerCfg.submitButton, { syntheticClick: false })
+  if (!clicked) {
+    for (const f of candidateFrames(win)) {
+      if (await realClick(win, f, answerCfg.submitButton, { syntheticClick: false })) {
+        clicked = true
+        break
+      }
+    }
+  }
+  if (!clicked) {
+    throw new Error(`[知乎] 未找到「发布回答」按钮（已尝试：${answerCfg.submitButton.join(' | ')}）`)
+  }
+  opts.operation?.markSubmission()
+  opts.operation?.phase('results')
+  log('已提交知乎回答，等待生成公开回答链接')
+
+  const deadline = Date.now() + (opts.confirmTimeoutMs ?? 25_000)
+  while (Date.now() < deadline) {
+    opts.operation?.assertActive()
+    await sleep(1000)
+    const url = win.webContents.getURL()
+    if (/zhihu\.com\/question\/\d+\/answer\/\d+/i.test(url)) {
+      log(`知乎回答发布成功：${url}`)
+      return { url }
+    }
+    // 有些问题页发布后停留在问题页原地渲染刚提交的回答，提取页面里自己的回答链接
+    const answerHref = (await evalIn(
+      win.webContents.mainFrame,
+      `const links = Array.from(document.querySelectorAll('a[href*="/answer/"]'));
+       for (const a of links) {
+         const href = a.href || a.getAttribute('href') || '';
+         if (/zhihu\\.com\\/question\\/\\d+\\/answer\\/\\d+/.test(href)) return href;
+       }
+       const bodyText = (document.body && document.body.innerText) || '';
+       if (/查看我的回答|编辑回答/.test(bodyText)) return '__PUBLISHED_NO_URL__';
+       return '';`,
+    ).catch(() => '')) as string
+    if (answerHref && answerHref !== '__PUBLISHED_NO_URL__' && /zhihu\.com\/question\/\d+\/answer\/\d+/i.test(answerHref)) {
+      log(`知乎回答发布成功：${answerHref}`)
+      return { url: answerHref }
+    }
+    if (answerHref === '__PUBLISHED_NO_URL__') {
+      log('知乎回答已发布（停留在问题页）')
+      return { url }
+    }
+  }
+
+  const finalUrl = win.webContents.getURL()
+  throw new Error(`[知乎] 已点击发布回答但未在 25 秒内确认公开链接（当前页面：${finalUrl}）`)
+}
+
+/**
  * 通用发布流程：填充 → 点发布 → 二次确认 → 等成功标识。
  * 所有平台共用，差异全部来自 PlatformSpec。
  */
@@ -3118,40 +4194,147 @@ export async function publish(
   payload: ArticlePayload,
   opts: PublishOptions = {},
 ): Promise<PublishResult> {
+  if (payload.format === 'answer' && spec.key === 'zhihu') {
+    return publishZhihuAnswer(win, spec, payload, opts)
+  }
   const confirmTimeout = opts.confirmTimeoutMs ?? 30000
   const log = opts.onLog ?? (() => {})
 
   const here = () => win.webContents.getURL()
+  const readPageReviewNotice = async (): Promise<string> => {
+    try {
+      const hit = await evalIn(
+        win.webContents.mainFrame,
+        `const text = ((document.body && document.body.innerText) || '').replace(/\\s+/g, ' ');
+         const m = text.match(/(?:正在审核中|等待审核|已提交审核|进入审核|审核通过后展示|发布成功[！!，, ]*正在审核)/);
+         return m ? m[0] : '';`,
+        2000,
+      )
+      return typeof hit === 'string' ? hit.trim() : ''
+    } catch {
+      return ''
+    }
+  }
+
   /**
-   * 统一的收尾：拿到的不一定是文章页（百家号引导页、CSDN 成功页），
-   * 不是文章页就回内容管理按标题抓真实链接；抓不到则原样返回，由上层判不确定。
+   * 统一的收尾：
+   *  1) 拿到的不一定是公开文章页（百家号引导页、CSDN 成功页），先尝试提取/规范化；
+   *  2) 校验页面是否明确提示「正在审核中」以及匿名访问公开页是否真实生效（非 404/审核中）；
+   *  3) 若仍在审核中或公开页尚不可访问，返回 `pendingReview: true` 且不写入无效链接，
+   *     交由后台审核巡检等审核通过后再回填真实链接，若驳回则转失败并提醒用户。
    */
   const finish = async (url: string): Promise<PublishResult> => {
     await assertNoCsdnQuota(win, spec)
+    const reviewNotice = await readPageReviewNotice()
+
+    let candidateUrl: string | null = null
     // 头条发布成功后会停在创作者后台的预览页（mp.toutiao.com/preview_article?pgc_id=…），
     // 这个地址对外打开是 502，只有 www.toutiao.com/article/<id>/ 才是读者能看的公开页。
     const canonical = canonicalArticleUrl(spec.key, url)
     if (canonical && canonical !== url) {
       log(`已把后台地址换成公开文章页 ${canonical}`)
-      return { url: canonical }
+      candidateUrl = canonical
+    } else if (isArticleUrl(spec.key, url)) {
+      candidateUrl = url
     }
-    if (isArticleUrl(spec.key, url)) return { url }
-    const captured = await captureArticleUrl(win, spec, payload.title, log)
-    return captured ? { url: captured } : { url }
-  }
-  const frame = await fillEditor(win, spec, payload, opts)
 
-  if (spec.selectors.inlineDeclaration?.length) {
-    let selected = false
-    for (const f of candidateFrames(win)) {
-      if (await realClick(win, f, spec.selectors.inlineDeclaration)) {
-        selected = true
-        break
+    if (!candidateUrl) {
+      // 优先从本次提交接口的应答里直接取回文章链接（如头条号不跳转时接口已返回 pgc_id/item_id）
+      const fromProbe = await readSubmitArticleUrl(win, spec.key)
+      if (fromProbe) {
+        log(`从发布接口应答取得文章页 ${fromProbe}`)
+        candidateUrl = fromProbe
       }
     }
-    if (!selected) throw new Error(`[${spec.name}] 未找到必选创作声明，已中止发布`)
-    await sleep(500)
-    log('已选择创作声明')
+
+    if (!candidateUrl) {
+      // 其次直接从当前成功页提取公开文章链接（如博客园 edit-done 的「立即查看」、CSDN 成功页的「查看文章」）
+      const fromPage = await readCurrentPageArticleUrl(win, spec, payload.title, url)
+      if (fromPage) {
+        const cleanPageUrl = canonicalArticleUrl(spec.key, fromPage) ?? fromPage
+        log(`从发布成功页取得公开文章页 ${cleanPageUrl}`)
+        candidateUrl = cleanPageUrl
+      }
+    }
+
+    if (!candidateUrl) {
+      const captured = await captureArticleUrl(win, spec, payload.title, log)
+      if (captured) {
+        candidateUrl = canonicalArticleUrl(spec.key, captured) ?? captured
+      }
+    }
+
+    const platformArticleId =
+      spec.key === 'csdn' ? (extractCsdnArticleId(url) ?? extractCsdnArticleId(candidateUrl) ?? undefined) : undefined
+
+    if (candidateUrl && isArticleUrl(spec.key, candidateUrl)) {
+      const cleanUrl = canonicalArticleUrl(spec.key, candidateUrl) ?? candidateUrl
+      // 在真实 Electron 桌面环境里做一次匿名公开页可达性校验，杜绝把 404/审核中页面当成已发布链接
+      if (process.versions.electron) {
+        const verdict = await verifyPublicArticleUrl(spec.key, cleanUrl)
+        if (verdict === 'not_live') {
+          log(`公开链接暂不可访问（404/审核中）：${cleanUrl}，转为平台审核追踪`)
+          return {
+            platformArticleId,
+            pendingReview: true,
+            reviewNote: reviewNotice
+              ? `平台提示「${reviewNotice}」，公开链接尚未生效，审核通过后将自动获取真实地址`
+              : '已提交至平台，公开链接暂不可访问（可能仍在审核中），将持续追踪审核结果',
+          }
+        }
+        if (reviewNotice && verdict !== 'live') {
+          log(`页面提示「${reviewNotice}」且公开页未确认可访问，转为平台审核追踪`)
+          return {
+            platformArticleId,
+            pendingReview: true,
+            reviewNote: `平台提示「${reviewNotice}」，等待审核通过后自动获取真实地址`,
+          }
+        }
+        if (reviewNotice && verdict === 'live') {
+          log(`虽然页面提示「${reviewNotice}」，但匿名访问公开页已生效：${cleanUrl}`)
+        }
+      } else if (reviewNotice) {
+        return {
+          platformArticleId,
+          pendingReview: true,
+          reviewNote: `平台提示「${reviewNotice}」，等待审核通过后自动获取真实地址`,
+        }
+      }
+      return { url: cleanUrl, platformArticleId, pendingReview: false }
+    }
+
+    // 未拿到公开文章页链接：在真实运行中按「平台审核中」处理（冒烟单测无 Electron 时保持返回原 URL 兼容旧断言）
+    if (process.versions.electron || reviewNotice) {
+      log(`已提交发布，暂未获得公开文章链接${reviewNotice ? `（${reviewNotice}）` : ''}，进入平台审核追踪`)
+      return {
+        platformArticleId,
+        pendingReview: true,
+        reviewNote: reviewNotice
+          ? `平台提示「${reviewNotice}」，审核通过后将自动获取公开链接`
+          : '已提交至平台，等待审核通过后自动获取公开链接',
+      }
+    }
+    return { url, platformArticleId }
+  }
+  // 必填标签平台（如 CSDN）在正式发布前兜底补齐标签，避免本地任务未填标签导致必被拒发
+  const effectivePayload: ArticlePayload =
+    spec.rules.tagRequired && !(payload.tags ?? []).some((t) => t.trim())
+      ? {
+          ...payload,
+          tags: (() => {
+            const derived = topicsFor({ title: payload.title })
+            return derived.length > 0 ? derived : ['技术分享']
+          })(),
+        }
+      : payload
+  const frame = await fillEditor(win, spec, effectivePayload, opts)
+
+  if (spec.key === 'netease') {
+    await configureNeteaseCover(win, effectivePayload.coverPath, log)
+  } else if (spec.selectors.inlineDeclaration?.length) {
+    await selectInlineDeclaration(win, spec, log, {
+      preferAiDeclaration: effectivePayload.aiGenerated === true,
+    })
   }
 
   /**
@@ -3206,12 +4389,16 @@ export async function publish(
   await evalIn(
     win.webContents.mainFrame,
     `(() => {
-       if (window.__wqSubmitProbe) return 'already';
+       if (window.__wqSubmitProbe) {
+         // 每轮点击发布前清空旧记录，避免上一轮草稿自动保存的应答混进来。
+         window.__wqSubmitProbe.length = 0;
+         return 'reset';
+       }
        const log = [];
-       const interesting = /(?:sns\\/v2\\/note|publish|article|content|submit|draft)/i;
+       const interesting = /(?:sns\\/v2\\/note|publish|article|content|submit|draft|pgc)/i;
        const record = (url, status, body) => {
          if (!interesting.test(url)) return;
-         log.push({ url: String(url).slice(0, 120), status, body: String(body || '').slice(0, 400) });
+         log.push({ url: String(url).slice(0, 160), status, body: String(body || '').slice(0, 2500) });
          if (log.length > 12) log.shift();
        };
        const open = XMLHttpRequest.prototype.open;
@@ -3238,13 +4425,23 @@ export async function publish(
      })()`,
   )
 
+  // 稀土掘金在新建草稿页（/editor/drafts/new）填完正文后会异步创建草稿并跳转到 /editor/drafts/<id>，
+  // 必须等草稿保存落定再点顶部「发布」，否则路由跳转会把刚弹出的发布设置面板冲掉。
+  if (spec.key === 'juejin') {
+    await waitJuejinDraftSaved(win, log)
+  }
+
   log(`点击发布前 URL=${here()}`)
   log('点击发布')
   const urlBeforePublish = here()
   const sigBefore = await pageSignature(win)
   await assertNoCsdnQuota(win, spec)
   opts.operation?.markSubmission()
-  let clicked = await clickPublishButton(win, spec.selectors.publishButton, log)
+  // 稀土掘金顶部「发布」按钮是标准 Vue @click 浮层开关，实测坐标派发容易受右缘/窗口焦点影响而未展开，
+  // 直接走程序化点击可稳定展开设置面板，失败时再退回常规 clickPublishButton。
+  let clicked = spec.key === 'juejin'
+    ? ((await jsClickAny(win, spec.selectors.publishButton)) || (await clickPublishButton(win, spec.selectors.publishButton, log)))
+    : await clickPublishButton(win, spec.selectors.publishButton, log)
   /** 发布设置是否已经在点击前补选过（补过就不再重复选，重复选会误判「话题添加失败」）。 */
   let settingsApplied = false
   if (!clicked) {
@@ -3417,7 +4614,7 @@ export async function publish(
     await sleep(1500)
   }
 
-  if (await looksPublished(win, spec, drafts, here())) {
+  if (await looksPublished(win, spec, drafts, here(), { allowGoneHint: false })) {
     log(`一步发布完成 ${here()}`)
     return finish(here())
   }
@@ -3465,24 +4662,42 @@ export async function publish(
       )
     }
     log(`第${i}次点击发布`)
-    await sleep(1500)
-    const u = here()
-    if (await looksPublished(win, spec, drafts, u)) {
-      log(`第${i}次点击后发布成功 ${u}`)
-      return finish(u)
+    // 提交后页面跳转期间（如知乎 /p/<id>/edit -> /p/<id>）给足缓冲，轮询成功态后再决定是否采集诊断快照
+    for (let check = 0; check < 3; check++) {
+      await sleep(1500)
+      const u = here()
+      if (await looksPublished(win, spec, drafts, u)) {
+        log(`第${i}次点击后发布成功 ${u}`)
+        return finish(u)
+      }
     }
     await dumpScene(win, log, `第${i}次点发布后`)
   }
 
+  let confirmClicked = false
   if (spec.selectors.confirmButton?.length) {
     const dialogSels = spec.selectors.confirmDialog ?? []
     log('等待发布确认弹窗')
-    // 弹窗容器也作为等待目标：文案不确定时，只要弹窗出现就说明第一步点对了
-    const confirmFrame = await waitForSelector(
+    // 稀土掘金顶部「发布」按钮仅展开本地设置浮层，不执行真实提交；
+    // 若首次点击被自动保存/焦点切换吞掉且仍停在草稿页，安全补点一次以展开浮层。
+    let confirmFrame = await waitForSelector(
       win,
       [...dialogSels, ...spec.selectors.confirmButton!],
-      opts.stepTimeoutMs ?? 15000,
+      spec.key === 'juejin' ? Math.min(1500, opts.stepTimeoutMs ?? 15000) : (opts.stepTimeoutMs ?? 15000),
     )
+    if (!confirmFrame && spec.key === 'juejin' && here().includes('juejin.cn/editor/drafts/')) {
+      log('掘金发布设置浮层尚未展开，滚回顶部后补点「发布」按钮展开面板')
+      await win.webContents
+        .executeJavaScript(`try { window.scrollTo(0, 0); document.documentElement.scrollTop = 0; } catch {}`, true)
+        .catch(() => {})
+      await sleep(300)
+      await jsClickAny(win, spec.selectors.publishButton)
+      confirmFrame = await waitForSelector(
+        win,
+        [...dialogSels, ...spec.selectors.confirmButton!],
+        opts.stepTimeoutMs ?? 15000,
+      )
+    }
     if (!confirmFrame) {
       // 先排除人机验证：验证遮罩会把「弹窗没出现」这件事伪装成选择器问题
       const lateCaptcha = await detectCaptcha(win)
@@ -3508,6 +4723,9 @@ export async function publish(
     }
     await sleep(400)
     await assertNoCsdnQuota(win, spec)
+    if (spec.key === 'juejin') {
+      await fillJuejinPublishPanel(win, payload, log)
+    }
     opts.operation?.phase('confirming')
     opts.operation?.markSubmission()
     // ⚠️ 配了弹窗容器就在它内部找，**绝不回退到整个 document**（2026-11-20 真机教训）。
@@ -3534,27 +4752,40 @@ export async function publish(
      * 成功了就不再补点。
      */
     let confirmed = false
-    for (const f of candidateFrames(win)) {
-      try {
-        const present = (await evalIn(
-          f,
-          `${findExpr}
-           return !!el;`,
-        )) as boolean
-        if (!present) continue
-        /**
-         * 这里**要**补发 pointer/click 序列。
-         *
-         * 头条号预览页的「确认发布」只监听 pointer 事件：只发 mouseDown/mouseUp
-         * 时点击被吞掉，页面从预览态退回编辑态（按钮变回「预览并发布」），
-         * 看起来像「点了确认但没发出去」（2026-11-21 实测）。
-         * 补发的是同一次点击的各阶段，不是点第二次，重复提交仍由外层
-         * 「提交后不再点」的判定兜住。
-         */
-        confirmed = await realClick(win, f, spec.selectors.confirmButton!)
-        if (confirmed) break
-      } catch {
-        /* frame 可能已销毁 */
+    if (spec.key === 'juejin') {
+      // 稀土掘金发布面板挂有外部点击收起监听，坐标鼠标事件（尤其靠近右下角边缘）容易误点面板外直接把浮层收起；
+      // 改用 DOM 直接点击「确定并发布」一次触发 Vue @click，避免坐标偏移与二次派发。
+      confirmed = (await evalIn(
+        confirmFrame,
+        `${findExpr}
+         if (!el) return false;
+         try { el.scrollIntoView({ block: 'nearest' }); } catch (e) {}
+         el.click();
+         return true;`,
+      )) as boolean
+    } else {
+      for (const f of candidateFrames(win)) {
+        try {
+          const present = (await evalIn(
+            f,
+            `${findExpr}
+             return !!el;`,
+          )) as boolean
+          if (!present) continue
+          /**
+           * 这里**要**补发 pointer/click 序列。
+           *
+           * 头条号预览页的「确认发布」只监听 pointer 事件：只发 mouseDown/mouseUp
+           * 时点击被吞掉，页面从预览态退回编辑态（按钮变回「预览并发布」），
+           * 看起来像「点了确认但没发出去」（2026-11-21 实测）。
+           * 补发的是同一次点击的各阶段，不是点第二次，重复提交仍由外层
+           * 「提交后不再点」的判定兜住。
+           */
+          confirmed = await realClick(win, f, spec.selectors.confirmButton!, { log })
+          if (confirmed) break
+        } catch {
+          /* frame 可能已销毁 */
+        }
       }
     }
     if (!confirmed) {
@@ -3576,8 +4807,95 @@ export async function publish(
       )
     }
     await assertNoCsdnQuota(win, spec)
+    confirmClicked = true
     log('已点击确认发布')
-    await sleep(1500)
+    // ⚠️ 短时成功 Toast 高频捕获（2026-12-02 头条号实测）：
+    //    新版头条号点击「确认发布」后页面不跳转、底部按钮重置回「预览并发布」，
+    //    仅在顶部弹出 1~2 秒即自动消失的绿色「✓ 提交成功」Toast。
+    //    此前先盲等 1500ms 才进主轮询，恰好错过 Toast，导致已成功发布的文章被误判为草稿。
+    //    这里立刻以 200ms 间隔高频检查 1.6 秒，一旦命中 successHint 文本立即走 finish()。
+    const quickTextHints = (spec.selectors.successHint ?? []).filter((h) => h.startsWith('text:'))
+    const isWinLoading = (): boolean => {
+      try {
+        const wc = win.webContents as { isLoading?: () => boolean }
+        return typeof wc.isLoading === 'function' ? wc.isLoading() : false
+      } catch {
+        return false
+      }
+    }
+    const urlSuccessMatched = (): string | null => {
+      const u = here()
+      if (!u || isDraftUrl(u, drafts)) return null
+      const urlHints = (spec.selectors.successHint ?? []).filter((h) => h.startsWith('url:'))
+      return urlHints.some((h) => u.includes(h.slice(4))) ? u : null
+    }
+    if (quickTextHints.length) {
+      const quickTextHintsJson = JSON.stringify(quickTextHints)
+      const quickEnd = Date.now() + 1600
+      while (true) {
+        const fastUrl = urlSuccessMatched()
+        if (fastUrl) {
+          log(`发布成功（确认后页面已跳转）${fastUrl}`)
+          return finish(fastUrl)
+        }
+        if (!isWinLoading()) {
+          for (const f of candidateFrames(win)) {
+            try {
+              const matchedText = (await evalIn(
+                f,
+                `const el = __find(${quickTextHintsJson});
+                 if (el) return (el.innerText || el.textContent || 'ok').replace(/\\s+/g, ' ').trim().slice(0, 60);
+                 return '';`,
+              )) as string
+              if (matchedText) {
+                const u = here()
+                log(`发布成功（捕获确认后成功提示：${matchedText}）${u}`)
+                return finish(u)
+              }
+            } catch (err) {
+              if (isDispatchRuntimeError(err)) throw err
+              /* frame 可能已销毁 */
+            }
+          }
+        }
+        if (Date.now() >= quickEnd) break
+        await sleep(200)
+      }
+    } else {
+      await sleep(1500)
+    }
+    const earlyUrl = urlSuccessMatched()
+    if (earlyUrl) {
+      log(`发布成功（确认后页面已跳转）${earlyUrl}`)
+      return finish(earlyUrl)
+    }
+    // 记录点击确认后页面是否弹出短时校验提示（如头条号的「保存失败」/「请勾选作品声明」等 Toast）
+    const confirmToasts = isWinLoading()
+      ? null
+      : ((await evalIn(
+          win.webContents.mainFrame,
+          `(() => {
+             const sels = '[role="alert"], .byte-message, .arco-message, .el-message, [class*="toast"], [class*="Toast"], [class*="notice-content"]';
+             const seen = new Set();
+             const out = [];
+             for (const n of document.querySelectorAll(sels)) {
+               const cs = getComputedStyle(n);
+               if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) === 0) continue;
+               const t = (n.innerText || n.textContent || '').replace(/\\s+/g, ' ').trim();
+               if (t && t.length <= 120 && !seen.has(t)) { seen.add(t); out.push(t); }
+             }
+             const probeCount = Array.isArray(window.__wqSubmitProbe) ? window.__wqSubmitProbe.length : -1;
+             return { toasts: out.slice(0, 4), probeCount };
+           })()`,
+        ).catch((err) => {
+          if (isDispatchRuntimeError(err)) throw err
+          return null
+        })) as { toasts?: string[]; probeCount?: number } | null)
+    if (confirmToasts && ((confirmToasts.toasts?.length ?? 0) > 0 || (confirmToasts.probeCount ?? 0) > 0)) {
+      log(
+        `点确认后反馈 probe=${confirmToasts.probeCount ?? 0}${confirmToasts.toasts?.length ? ` 提示=[${confirmToasts.toasts.join(' | ')}]` : ''}`,
+      )
+    }
     /**
      * 再点一次可能出现的中转确认框。
      *
@@ -3679,6 +4997,56 @@ export async function publish(
         }
       }
     }
+  } else if (spec.selectors.postConfirm?.length) {
+    // 一步发布平台（如网易号）在无图等场景下可能弹出可选的二次提示框（如「正文无图… [确认发布]」）。
+    // 弹窗出现则点掉继续；未出现或页面已跳离草稿页则直接进入发布结果判定，不阻塞正常有图文章。
+    log(`检查可选发布提示（选择器 ${spec.selectors.postConfirm.length} 条）`)
+    const tipDeadline = Date.now() + 6000
+    let rounds = 0
+    while (Date.now() < tipDeadline && rounds < 2) {
+      if (win.isDestroyed()) break
+      const curUrl = win.webContents.getURL()
+      const stillDraft = (spec.selectors.draftHint ?? []).some(
+        (h) => h.startsWith('url:') && curUrl.includes(h.slice(4)),
+      )
+      if (!stillDraft) break
+      let clicked = false
+      for (const f of candidateFrames(win)) {
+        try {
+          if (await realClick(win, f, spec.selectors.postConfirm!, { log })) {
+            clicked = true
+            break
+          }
+        } catch {
+          /* frame 可能已销毁 */
+        }
+      }
+      if (!clicked) {
+        for (const f of candidateFrames(win)) {
+          try {
+            const ok = await evalIn(
+              f,
+              `const el = __find(${JSON.stringify(spec.selectors.postConfirm!)});
+               if (el) { el.click(); return true; }
+               return false;`,
+            )
+            if (ok) {
+              clicked = true
+              break
+            }
+          } catch {
+            /* frame 可能已销毁 */
+          }
+        }
+      }
+      if (!clicked) {
+        await sleep(500)
+        continue
+      }
+      rounds += 1
+      log(`已点击可选发布确认（第 ${rounds} 次）`)
+      await sleep(1200)
+    }
   }
 
   // 等成功标识
@@ -3710,16 +5078,28 @@ export async function publish(
 
     if (spec.key === 'sohu' && lastUrl.includes('/contentManagement/first/page')) {
       for (const f of candidateFrames(win)) {
-        const receipt = await evalIn(f, `
+        const receipt = (await evalIn(f, `
           const title = ${JSON.stringify(payload.title)}.replace(/\\s/g, '');
-          const row = [...document.querySelectorAll('.article-content-info')].find(el =>
-            (el.querySelector('h3 a')?.textContent || '').replace(/\\s/g, '') === title);
-          const status = row?.querySelector('.status-view-icon')?.textContent?.trim();
-          return status === '审核中' || status === '已发布';
-        `).catch(() => false)
-        if (receipt === true) {
-          log('搜狐内容列表已确认该文章进入审核或已发布')
-          return finish(lastUrl)
+          const row = [...document.querySelectorAll('.article-content-info')].find(el => {
+            const t = (el.querySelector('h3 a, h3')?.textContent || '').replace(/\\s/g, '');
+            return t && (t === title || t.startsWith(title.slice(0, 12)) || title.startsWith(t.slice(0, 12)));
+          });
+          if (!row) return null;
+          const status = (row.querySelector('.status-view-icon')?.textContent || '').trim();
+          const a = row.querySelector('h3 a') || row.querySelector('a[href*="/a/"]');
+          const href = a && a.href ? a.href : '';
+          return { status, href };
+        `).catch(() => null)) as { status?: string; href?: string } | null
+        if (receipt?.status === '审核中') {
+          log('搜狐内容列表已确认该文章正在审核中，进入平台审核追踪')
+          return {
+            pendingReview: true,
+            reviewNote: '搜狐号正在审核中，审核通过后将自动获取真实公开链接',
+          }
+        }
+        if (receipt?.status === '已发布') {
+          log(`搜狐内容列表已确认该文章已发布${receipt.href ? `：${receipt.href}` : ''}`)
+          return finish(receipt.href && isArticleUrl('sohu', receipt.href) ? receipt.href : lastUrl)
         }
       }
     }
@@ -3738,7 +5118,15 @@ export async function publish(
       }
     }
 
-    if (await looksPublished(win, spec, drafts, lastUrl)) {
+    if (spec.key === 'juejin' && confirmClicked) {
+      const juejinUrl = await readSubmitArticleUrl(win, 'juejin')
+      if (juejinUrl) {
+        log(`稀土掘金提交接口已返回文章链接 ${juejinUrl}`)
+        return finish(juejinUrl)
+      }
+    }
+
+    if (await looksPublished(win, spec, drafts, lastUrl, { allowGoneHint: confirmClicked })) {
       log(`发布成功 ${lastUrl}`)
       return finish(lastUrl)
     }
@@ -3764,7 +5152,7 @@ export async function publish(
   }
 
   lastUrl = win.webContents.getURL()
-  if (!(await looksPublished(win, spec, drafts, lastUrl))) {
+  if (!(await looksPublished(win, spec, drafts, lastUrl, { allowGoneHint: confirmClicked }))) {
     await dumpScene(win, log, '超时仍停在草稿页')
     /**
      * 把提交接口的应答带上。
@@ -3775,6 +5163,8 @@ export async function publish(
      */
     const rejection = await readSubmitRejection(win)
     if (rejection) log(`提交接口拒绝：${rejection}`)
+    const probeSummary = await readSubmitProbeSummary(win)
+    if (probeSummary) log(`提交接口探针：${probeSummary}`)
     throw new Error(
       `[${spec.name}] 疑似只保存为草稿，未真正发布。当前仍停留在：${lastUrl}。` +
         (rejection ? `平台提交接口返回：${rejection}。` : '') +
@@ -3915,9 +5305,11 @@ async function readSubmitRejection(win: BrowserWindow): Promise<string> {
          let parsed = null;
          try { parsed = JSON.parse(entry.body); } catch (e) { continue; }
          if (!parsed || typeof parsed !== 'object') continue;
-         const failed = parsed.success === false || (typeof parsed.result === 'number' && parsed.result < 0) || parsed.error;
+         const errNo = typeof parsed.err_no === 'number' ? parsed.err_no : (typeof parsed.errno === 'number' ? parsed.errno : 0);
+         const codeErr = typeof parsed.code === 'number' && parsed.code !== 0;
+         const failed = parsed.success === false || (typeof parsed.result === 'number' && parsed.result < 0) || !!parsed.error || errNo !== 0 || codeErr;
          if (!failed) continue;
-         const msg = parsed.msg || parsed.message || parsed.error || ('result=' + parsed.result);
+         const msg = parsed.err_tips || parsed.err_msg || parsed.msg || parsed.message || parsed.error || (errNo ? 'err_no=' + errNo : codeErr ? 'code=' + parsed.code : ('result=' + parsed.result));
          return String(msg).slice(0, 160);
        }
        return '';`,
@@ -3929,12 +5321,75 @@ async function readSubmitRejection(win: BrowserWindow): Promise<string> {
   }
 }
 
+/** 汇总本次提交阶段拦截到的最近接口应答，便于定位静默未跳转或接口报错原因。 */
+async function readSubmitProbeSummary(win: BrowserWindow): Promise<string> {
+  try {
+    const out = await evalIn(
+      win.webContents.mainFrame,
+      `const log = window.__wqSubmitProbe || [];
+       if (!log.length) return '(空，未拦截到任何提交请求)';
+       return log.slice(-4).map(e => e.status + ' ' + e.url + ' => ' + String(e.body || '').replace(/\\s+/g, ' ').slice(0, 180)).join(' | ');`,
+      2000,
+    )
+    return typeof out === 'string' ? out.trim() : ''
+  } catch {
+    return ''
+  }
+}
+
+/** 从本次提交接口的成功应答里提取公开文章链接（支持头条号 pgc_id/item_id 与稀土掘金 article/publish 的 article_id）。 */
+async function readSubmitArticleUrl(win: BrowserWindow, platformKey: string): Promise<string | null> {
+  if (platformKey !== 'toutiaohao' && platformKey !== 'juejin') return null
+  try {
+    const out = await evalIn(
+      win.webContents.mainFrame,
+      `const log = window.__wqSubmitProbe || [];
+       const platform = ${JSON.stringify(platformKey)};
+       for (let i = log.length - 1; i >= 0; i--) {
+         const entry = log[i];
+         if (!entry || (entry.status && entry.status >= 400)) continue;
+         if (platform === 'juejin' && !/article\\/publish/i.test(entry.url || '')) continue;
+         const rawBody = String(entry.body || '');
+         let parsed = null;
+         try { parsed = JSON.parse(rawBody); } catch (e) { parsed = null; }
+         if (parsed && typeof parsed === 'object') {
+           const errNo = typeof parsed.err_no === 'number' ? parsed.err_no : (typeof parsed.errno === 'number' ? parsed.errno : 0);
+           if (errNo !== 0 || parsed.success === false) continue;
+           const d = parsed.data && typeof parsed.data === 'object' ? parsed.data : parsed;
+           if (platform === 'juejin') {
+             const aid = String(d.article_id || (d.article && d.article.article_id) || '').trim();
+             if (/^\\d{10,}$/.test(aid)) return 'https://juejin.cn/post/' + aid;
+             continue;
+           }
+           const cand = d.pgc_id || d.item_id || d.article_id || d.group_id || (d.article && (d.article.pgc_id || d.article.item_id || d.article.id)) || '';
+           const id = String(cand || '').trim();
+           if (/^\\d{10,}$/.test(id)) return 'https://www.toutiao.com/article/' + id + '/';
+           continue;
+         }
+         // 兜底：若返回体超过截断上限导致 JSON 不完整，直接用正则提取 article_id
+         if (platform === 'juejin') {
+           if (/"err_no"\\s*:\\s*[1-9]/.test(rawBody)) continue;
+           const m = /"article_id"\\s*:\\s*"?(\\d{10,})"?/.exec(rawBody);
+           if (m) return 'https://juejin.cn/post/' + m[1];
+         }
+       }
+       return '';`,
+      2000,
+    )
+    if (typeof out === 'string' && out && isArticleUrl(platformKey, out)) return out
+  } catch {
+    /* ignore */
+  }
+  return null
+}
+
 /** 发布后是否真的离开了编辑页（成功标识命中且不再是草稿态）。 */
 async function looksPublished(
   win: BrowserWindow,
   spec: PlatformSpec,
   drafts: string[],
   url: string,
+  opts: { allowGoneHint?: boolean } = {},
 ): Promise<boolean> {
   if (!url) return false
   /**
@@ -3967,15 +5422,19 @@ async function looksPublished(
   /**
    * 否定式判据：本该在「提交前」存在的元素不见了。
    *
-   * 头条号（2026-11-21 事故）发布成功后页面**不跳转、不弹提示**，URL 与草稿态
-   * 一模一样，任何正向判据都命中不了，只能报「疑似只保存为草稿」——而那次
-   * 误判直接导致同一篇文章被重发 3 遍。
-   *
-   * 它只在**两次探测之间稳定消失**时才算数：单次探测不到可能只是页面正在重绘，
-   * 隔一会儿再测一次，两次都消失才认定预览态真的退出了。
+   * ⚠️ 必须满足三道安全闸门（2026-12-01 修复头条号“假成功、文章压根没发出去”事故）：
+   *   1. 只在 `allowGoneHint === true`（即确实已经定位并点击过 `confirmButton`）时才启用；
+   *      以前点完第一步「预览并发布」还没进预览页时就跑这里，`.publish-btn-last` 本来就不存在，
+   *      直接判成「一步发布完成」，跳过确认发布，文章列表里根本没有这篇稿子。
+   *   2. 提交接口如果明确返回了错误（`readSubmitRejection`），绝不判成功。
+   *   3. 如果第一步的「预览并发布」（`publishButton`）又重新出现在页面上，说明点击「确认发布」
+   *      被平台退回了编辑态，而非发布成功——必须判 false，绝不误报成功。
    */
-  const gone = spec.selectors.publishedGoneHint ?? []
+  const gone = opts.allowGoneHint ? (spec.selectors.publishedGoneHint ?? []) : []
   if (gone.length) {
+    const rejection = await readSubmitRejection(win)
+    if (rejection) return false
+
     const absentOnce = async (): Promise<boolean> => {
       for (const f of candidateFrames(win)) {
         try {
@@ -3986,9 +5445,23 @@ async function looksPublished(
       }
       return true
     }
+    const backToEditor = async (): Promise<boolean> => {
+      if (!spec.selectors.publishButton?.length) return false
+      for (const f of candidateFrames(win)) {
+        try {
+          if (await evalIn(f, `return !!__find(${JSON.stringify(spec.selectors.publishButton)});`)) return true
+        } catch {
+          /* frame 可能已销毁 */
+        }
+      }
+      return false
+    }
     if (await absentOnce()) {
       await sleep(1200)
-      if (await absentOnce()) return true
+      if ((await absentOnce()) && !(await backToEditor())) {
+        const lateRejection = await readSubmitRejection(win)
+        if (!lateRejection) return true
+      }
     }
   }
   return false

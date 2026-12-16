@@ -9,6 +9,7 @@ import { accountCreate, accountPatch } from '../services/account-validation'
 import { checkAllAndSync, getLoginWatchState, setCheckInterval, DEFAULT_INTERVAL_MIN } from '../services/login-watch'
 import { dispatchService, validateFor, warnFor } from '../services/dispatch-service'
 import { PLATFORM_KEYS, SPECS } from '../platform/specs'
+import { searchZhihuQuestionsWithAccount } from '../platform/zhihu-answer'
 import type { PlatformKey } from '../platform/types'
 import { APP_NAME, resolveUserDataDir } from '../utils/paths'
 import { writeCliRuntime } from '../utils/cli-runtime'
@@ -24,7 +25,11 @@ const articleCreate = z.object({
   summary: z.string().optional(),
   tags: z.string().optional(),
   coverPath: z.string().optional(),
+  imagesJson: z.string().optional(),
   videoPath: z.string().optional(),
+  format: z.enum(['article', 'image_text', 'video', 'answer']).optional(),
+  targetUrl: z.string().optional(),
+  targetQuery: z.string().optional(),
   form: z.enum(['image', 'video', 'article']).optional(),
   status: z.enum(['draft', 'published', 'archived']).optional(),
 })
@@ -42,7 +47,11 @@ const articlePatch = z.object({
   summary: z.string().nullable().optional(),
   tags: z.string().nullable().optional(),
   coverPath: z.string().nullable().optional(),
+  imagesJson: z.string().nullable().optional(),
   videoPath: z.string().nullable().optional(),
+  format: z.enum(['article', 'image_text', 'video', 'answer']).nullable().optional(),
+  targetUrl: z.string().nullable().optional(),
+  targetQuery: z.string().nullable().optional(),
   form: z.enum(['image', 'video', 'article']).nullable().optional(),
   status: z.enum(['draft', 'published', 'archived']).optional(),
 })
@@ -118,14 +127,16 @@ export async function startHttpServer(
       key: k,
       name: SPECS[k].name,
       editorUrl: SPECS[k].editorUrl,
+      supportedFormats: SPECS[k].supportedFormats,
+      defaultFormat: SPECS[k].defaultFormat,
       rules: SPECS[k].rules,
     })),
   )
 
   // ---------- 文章 ----------
   app.get('/api/articles', async (req) => {
-    const q = req.query as { status?: string }
-    return articleService.list(q.status)
+    const q = req.query as { status?: string; format?: string }
+    return articleService.list(q.status, q.format)
   })
   app.get('/api/articles/:id', async (req, reply) => {
     const id = Number((req.params as { id: string }).id)
@@ -149,6 +160,25 @@ export async function startHttpServer(
   app.delete('/api/articles/:id', async (req) => {
     const id = Number((req.params as { id: string }).id)
     return { ok: articleService.remove(id) }
+  })
+
+  app.post('/api/zhihu/search-questions', async (req, reply) => {
+    const body = z
+      .object({
+        query: z.string().min(1).max(200),
+        accountId: z.number().int().positive().optional(),
+        limit: z.number().int().min(1).max(20).optional(),
+      })
+      .safeParse(req.body)
+    if (!body.success) return reply.code(400).send({ error: body.error.message })
+    try {
+      return await searchZhihuQuestionsWithAccount(body.data.query, {
+        accountId: body.data.accountId,
+        limit: body.data.limit,
+      })
+    } catch (e) {
+      return reply.code(409).send({ error: e instanceof Error ? e.message : String(e) })
+    }
   })
 
   // ---------- 平台账号 ----------
@@ -271,6 +301,7 @@ export async function startHttpServer(
   // 浏览器标签页是客户端，本机进程是服务端：网页 POST 命令、客户端用 SSE 推状态。
   // 身份来自服务端签发的短效 JWT，客户端离线验签——没有配对码，也没有出站长连接。
   await registerHubRoutes(app, { port })
+
 
   // ---------- 分发 ----------
   app.get('/api/distributions', async (req) => {

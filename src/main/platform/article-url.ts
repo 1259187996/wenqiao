@@ -18,10 +18,18 @@ const ARTICLE_PATTERNS: Record<string, RegExp> = {
   //    那是发布成功后的引导页，对用户没有价值，且它带同一篇的 id，
   //    一旦被当成文章页，finish() 就直接返回它、不再去内容列表回抓真实链接。
   csdn: /blog\.csdn\.net\/[^/]+\/article\/details\/\d+/,
-  cnblogs: /cnblogs\.com\/[^/]+\/p\/\d+\.html/,
+  // 博客园现行公开链接普遍省略 `.html`（形如 www.cnblogs.com/<blog>/p/<id>），
+  // 同时兼容老式 `.html` 后缀和 `/articles/<id>` 文章路径。
+  cnblogs: /cnblogs\.com\/[^/]+\/(?:p|articles)\/\d+(?:\.html)?(?:[?#]|$)/,
+  // 稀土掘金公开文章页形如 https://juejin.cn/post/7412345678901234567
+  // （发布成功后跳转的 /published?id=... 不是公开页，由 canonicalArticleUrl 归一成 /post/<id>）
+  juejin: /juejin\.cn\/post\/\d+(?:[?#]|$)/,
   sohu: /sohu\.com\/a\/\d+/,
+  // 网易号公开文章页形如 https://www.163.com/dy/article/JXXXXXXXXXXXXXXX.html
+  // 或移动端 https://c.m.163.com/news/a/JXXXXXXXXXXXXXXX.html
+  netease: /(?:www\.)?163\.com\/dy\/article\/[A-Za-z0-9]+\.html(?:[?#]|$)|c\.m\.163\.com\/news\/a\/[A-Za-z0-9]+\.html(?:[?#]|$)/,
   xiaohongshu: /xiaohongshu\.com\/(?:explore|discovery\/item)\/[0-9a-z]+/,
-  douyin: /douyin\.com\/video\/\d+/,
+  douyin: /(?:douyin\.com\/(?:video|note|article)\/\d+|iesdouyin\.com\/share\/(?:video|note|article)\/\d+)/,
   weixin_channels: /channels\.weixin\.qq\.com\/platform\/post\/\d+/,
 }
 
@@ -58,10 +66,47 @@ export function canonicalArticleUrl(platformKey: string, url: string | null | un
   } catch {
     return null
   }
+  if (platformKey === 'csdn') {
+    const m = /^\/([^/]+)\/article\/details\/(\d+)/.exec(parsed.pathname)
+    if (/(^|\.)blog\.csdn\.net$/i.test(parsed.hostname) && m) {
+      const clean = `https://blog.csdn.net/${m[1]}/article/details/${m[2]}`
+      return clean !== url ? clean : null
+    }
+    return null
+  }
+  if (platformKey === 'juejin') {
+    if (!/(^|\.)juejin\.cn$/i.test(parsed.hostname)) return null
+    const postMatch = /^\/post\/(\d+)/.exec(parsed.pathname)
+    if (postMatch) {
+      const clean = `https://juejin.cn/post/${postMatch[1]}`
+      return clean !== url ? clean : null
+    }
+    // 掘金发布成功后会跳到 https://juejin.cn/published?id=<articleId>&...
+    const publishedId = parsed.searchParams.get('id') ?? parsed.searchParams.get('article_id') ?? ''
+    if (/^\d{10,}$/.test(publishedId)) {
+      return `https://juejin.cn/post/${publishedId}`
+    }
+    return null
+  }
+  if (platformKey === 'netease') {
+    if (!/(^|\.)163\.com$/i.test(parsed.hostname)) return null
+    const m = /^\/(?:dy\/article|news\/a)\/([A-Za-z0-9]+)\.html/.exec(parsed.pathname)
+    if (m) {
+      const clean = `https://www.163.com/dy/article/${m[1]}.html`
+      return clean !== url ? clean : null
+    }
+    return null
+  }
   if (platformKey !== 'toutiaohao') return null
-  // 已经是公开页的就不用动
-  if (isArticleUrl(platformKey, parsed.href)) return null
   if (!/(^|\.)toutiao\.com$/i.test(parsed.hostname)) return null
+  // 已经是公开页但带有创作者后台追踪参数（enter_from / gd_ext_json 等）时，剥离 query 保留干净公开链接
+  if (isArticleUrl(platformKey, parsed.href)) {
+    const cleanMatch = /^\/(?:article\/|item\/|i|a)(\d+)/.exec(parsed.pathname)
+    if (cleanMatch && (parsed.search || parsed.hash)) {
+      return `https://www.toutiao.com/article/${cleanMatch[1]}/`
+    }
+    return null
+  }
   const id =
     parsed.searchParams.get('pgc_id') ??
     parsed.searchParams.get('item_id') ??

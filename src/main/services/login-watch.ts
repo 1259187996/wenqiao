@@ -86,21 +86,44 @@ export async function checkAllAndSync(reason: string): Promise<{
     return { checked: 0, changed: 0, online: 0, intervalMin }
   }
 
+  const CHECK_ONE_TIMEOUT_MS = 40_000
   running = true
   let changed = 0
   let online = 0
   const changedIds: number[] = []
   try {
     for (const acc of list) {
+      let checkTimer: NodeJS.Timeout | undefined
       try {
-        const result = await accountService.checkStatus(acc.id)
+        const result = await Promise.race([
+          accountService.checkStatus(acc.id),
+          new Promise<never>((_, reject) => {
+            checkTimer = setTimeout(() => {
+              reject(new Error(`单账号登录巡检超时（${CHECK_ONE_TIMEOUT_MS}ms）`))
+            }, CHECK_ONE_TIMEOUT_MS)
+            checkTimer.unref?.()
+          }),
+        ])
         if (result.ok) online += 1
         if (before.get(acc.id) !== result.status) {
           changed += 1
           changedIds.push(acc.id)
         }
       } catch (e) {
-        logger.warn('account', `登录巡检失败 account=${acc.id}`, e instanceof Error ? e.message : String(e))
+        const msg = e instanceof Error ? e.message : String(e)
+        logger.warn('account', `登录巡检失败 account=${acc.id}`, msg)
+        if (msg.includes('超时')) {
+          // 回收可能卡死在导航里的后台窗口，避免阻塞后续轮次
+          setTimeout(() => {
+            try {
+              sessionManager.releaseWorker(acc.id)
+            } catch {
+              /* ignore */
+            }
+          }, 50)
+        }
+      } finally {
+        if (checkTimer) clearTimeout(checkTimer)
       }
     }
   } finally {

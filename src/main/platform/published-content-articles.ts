@@ -5,6 +5,8 @@ export const ARTICLE_CONTENT_HOMES: Readonly<Record<string, string>> = Object.fr
   zhihu: 'https://www.zhihu.com/creator',
   cnblogs: 'https://i.cnblogs.com/posts',
   sohu: 'https://mp.sohu.com/home',
+  juejin: 'https://juejin.cn/creator/content/article/essays',
+  netease: 'https://mp.163.com/#/content-manage',
 })
 
 const MAX_ITEMS = 50
@@ -23,12 +25,16 @@ function string(value: unknown, name: string): string {
   if (typeof value !== 'string') fail(`malformed ${name}`)
   return value.trim()
 }
-function id(value: unknown): string {
+function id(value: unknown, platform?: string): string {
   if (typeof value === 'number') {
     if (!Number.isSafeInteger(value) || value < 1) fail('unsafe numeric id')
     return String(value)
   }
   const result = string(value, 'article id')
+  if (platform === 'netease') {
+    if (!/^[A-Za-z0-9]{6,40}$/.test(result)) fail('malformed article id')
+    return result
+  }
   if (!/^\d+(?:_\d+)?$/.test(result)) fail('malformed article id')
   return result
 }
@@ -81,7 +87,7 @@ export function normalizeArticleItem(platform: string, input: unknown): Publishe
   if (!row) fail('malformed article row')
   const title = string(row.title, 'article title')
   if (!title) fail('article title is missing')
-  const externalId = id(row.id)
+  const externalId = id(row.id, platform)
   const url = normalizeArticleUrl(row.url)
   if (url) {
     const parsed = new URL(url)
@@ -92,7 +98,11 @@ export function normalizeArticleItem(platform: string, input: unknown): Publishe
         : platform === 'zhihu' && parsed.hostname === 'zhuanlan.zhihu.com'
           ? /^\/p\/(\d+)\/?$/.exec(parsed.pathname)?.[1]
           : platform === 'zhihu' && parsed.hostname === 'www.zhihu.com'
-            ? /^\/question\/\d+\/answer\/(\d+)\/?$/.exec(parsed.pathname)?.[1] : null
+            ? /^\/question\/\d+\/answer\/(\d+)\/?$/.exec(parsed.pathname)?.[1]
+            : platform === 'juejin' && parsed.hostname === 'juejin.cn'
+              ? /^\/post\/(\d+)\/?$/.exec(parsed.pathname)?.[1]
+              : platform === 'netease' && /^(?:www\.)?163\.com$/.test(parsed.hostname)
+                ? /^\/dy\/article\/([A-Za-z0-9]+)\.html\/?$/.exec(parsed.pathname)?.[1] : null
     if (!matchedId || matchedId !== externalId) fail('article URL does not match platform/id')
   }
   const contentType = string(row.type, 'article type')
@@ -252,9 +262,9 @@ function articlePageProbe(args: { platform: string; section: string; page: numbe
     const nodes = Array.from(body.querySelectorAll('.article-content-wrap'))
     if (nodes.length > 50) return error('sohu list exceeds 50 items per page')
     rows = nodes.map(wrap => {
-      const a = wrap.querySelector<HTMLAnchorElement>('.article-content-info h3.title a')
+      const a = wrap.querySelector<HTMLAnchorElement>('.article-content-info h3.title a') || wrap.querySelector<HTMLAnchorElement>('a[href*="/a/"]')
       const href = a?.href || null
-      const match = href ? new URL(href).pathname.match(/^\/a\/(\d+(?:_\d+)?)$/) : null
+      const match = href ? new URL(href).pathname.match(/^\/a\/(\d+(?:_\d+)?)\/?$/) : null
       return { id: match?.[1], title: text(a), url: href, publishedAt: text(wrap.querySelector('.date-common')) || null, status, type: '文章' }
     })
   }
@@ -274,10 +284,371 @@ function executeBounded(execute: (code: string) => Promise<unknown>, code: strin
   })
 }
 
+/**
+ * 知乎已发布文章/回答列表抓取（在已登录的 www.zhihu.com 同源上下文内调用官方列表接口）。
+ * 优先走 `/api/v4/me` + `/api/v4/members/{url_token}/articles`，即使未开通创作中心的账号也能读取；
+ * 若为空再尝试 `/api/v4/creators/creations/v2/all` 兜底，最后兜底读取 DOM 里的专栏链接。
+ */
+async function readZhihuContentPage(
+  page: number,
+  cursor: string | undefined,
+  execute: (code: string) => Promise<unknown>,
+): Promise<PublishedPage> {
+  const offset = (page - 1) * 20
+  const script = `(async () => {
+    try {
+      const host = location.hostname;
+      if (host !== 'www.zhihu.com' || /\\/(?:signin|signup)(?:\\/|$)/.test(location.pathname)) {
+        return { state: 'error', message: '知乎登录已失效，请先登录账号' };
+      }
+      const rows = [];
+      const seen = new Set();
+      let total = 0;
+      let hasMore = false;
+      const pushRow = (id, title, url, publishedAt, type, status) => {
+        const sid = String(id || '').trim();
+        const stitle = String(title || '').trim();
+        if (!sid || !stitle || seen.has(sid)) return;
+        seen.add(sid);
+        rows.push({ id: sid, title: stitle, url: url || null, publishedAt: publishedAt ?? null, type: type || '文章', status: status || '已发布' });
+      };
+
+      // 1) 通过 /api/v4/me 获取 url_token 再查当前账号专栏文章列表
+      const meRes = await fetch('/api/v4/me?include=url_token', { credentials: 'include', signal: AbortSignal.timeout(10000) }).catch(() => null);
+      if (meRes && meRes.ok) {
+        const me = await meRes.json().catch(() => null);
+        const token = me && typeof me.url_token === 'string' ? me.url_token.trim() : '';
+        if (token) {
+          const artRes = await fetch('/api/v4/members/' + encodeURIComponent(token) + '/articles?limit=20&offset=${offset}&sort_by=created', {
+            credentials: 'include',
+            signal: AbortSignal.timeout(12000),
+          }).catch(() => null);
+          if (artRes && artRes.ok) {
+            const payload = await artRes.json().catch(() => null);
+            const data = Array.isArray(payload && payload.data) ? payload.data : [];
+            for (const item of data) {
+              const id = item && (item.id || item.article_id);
+              const title = item && item.title;
+              if (!id || !title) continue;
+              const ts = Number(item.created || item.updated || 0);
+              const publishedAt = Number.isFinite(ts) && ts > 0 ? (ts < 1e12 ? ts * 1000 : ts) : null;
+              pushRow(id, title, 'https://zhuanlan.zhihu.com/p/' + String(id), publishedAt, '文章', '已发布');
+            }
+            const paging = payload && payload.paging;
+            if (paging && typeof paging.totals === 'number' && Number.isSafeInteger(paging.totals)) {
+              total = Math.max(total, paging.totals);
+            }
+            if (paging && paging.is_end === false) hasMore = true;
+          }
+        }
+      }
+
+      // 2) 补查创作中心综合内容接口（覆盖文章与回答）
+      if (rows.length === 0) {
+        const crRes = await fetch('/api/v4/creators/creations/v2/all?start=0&end=0&limit=20&offset=${offset}&need_co_creation=1&sort_type=created', {
+          credentials: 'include',
+          signal: AbortSignal.timeout(12000),
+        }).catch(() => null);
+        if (crRes && crRes.ok) {
+          const payload = await crRes.json().catch(() => null);
+          const data = Array.isArray(payload && payload.data) ? payload.data : [];
+          for (const entry of data) {
+            const item = (entry && entry.data) || entry || {};
+            const kind = String(item.type || entry.type || '').toLowerCase();
+            if (kind === 'article') {
+              const id = item.id;
+              const title = item.title;
+              const ts = Number(item.created || item.created_time || item.updated_time || 0);
+              const publishedAt = Number.isFinite(ts) && ts > 0 ? (ts < 1e12 ? ts * 1000 : ts) : null;
+              pushRow(id, title, id ? 'https://zhuanlan.zhihu.com/p/' + String(id) : null, publishedAt, '文章', '已发布');
+            } else if (kind === 'answer' && item.question && item.question.id && item.id) {
+              const ts = Number(item.created_time || item.updated_time || 0);
+              const publishedAt = Number.isFinite(ts) && ts > 0 ? (ts < 1e12 ? ts * 1000 : ts) : null;
+              pushRow(item.id, item.question.title || ('回答 ' + item.id), 'https://www.zhihu.com/question/' + String(item.question.id) + '/answer/' + String(item.id), publishedAt, '回答', '已发布');
+            }
+          }
+          const paging = payload && payload.paging;
+          if (paging && typeof paging.totals === 'number' && Number.isSafeInteger(paging.totals)) {
+            total = Math.max(total, paging.totals);
+          }
+          if (paging && paging.is_end === false) hasMore = true;
+        }
+      }
+
+      // 3) 兜底：从当前页面 DOM 读取专栏链接
+      if (rows.length === 0) {
+        for (const a of Array.from(document.querySelectorAll('a[href*="zhuanlan.zhihu.com/p/"]'))) {
+          const href = a.href || '';
+          const m = /zhuanlan\\.zhihu\\.com\\/p\\/(\\d+)/.exec(href);
+          const title = (a.innerText || a.textContent || '').trim();
+          if (m && title) pushRow(m[1], title, 'https://zhuanlan.zhihu.com/p/' + m[1], null, '文章', '已发布');
+        }
+      }
+
+      total = Math.max(total, rows.length);
+      return { state: 'ready', listKnown: true, page: ${page}, rows: rows.slice(0, 50), total, hasMore };
+    } catch (e) {
+      return { state: 'error', message: (e && e.message) ? String(e.message) : '知乎列表读取异常' };
+    }
+  })()`
+  const raw = await executeBounded(execute, script, 20000)
+  const response = object(raw)
+  if (!response || typeof response.state !== 'string') fail('malformed zhihu execution result')
+  if (response.state === 'error') fail(string(response.message, 'zhihu reader error'))
+  if (response.state !== 'ready') fail('unexpected zhihu reader state')
+  return normalizeArticleContentPage('zhihu', response, cursor)
+}
+
+/**
+ * 稀土掘金文章列表抓取（在已登录的 juejin.cn 创作者中心上下文内调用官方接口 + 列表 DOM 补充）。
+ *
+ * 1) `GET https://api.juejin.cn/user_api/v1/user/get` 校验登录态并获取 `user_id`；
+ * 2) `POST https://api.juejin.cn/content_api/v1/article/query_list` 拉取已发布文章列表（含精确 article_id、标题、ctime、audit_status）；
+ * 3) 第 1 页同时补充扫描创作者中心 DOM（覆盖尚未出现在公开列表的「审核中 / 未通过」条目，供审核巡检感知）。
+ */
+async function readJuejinContentPage(
+  page: number,
+  cursor: string | undefined,
+  execute: (code: string) => Promise<unknown>,
+): Promise<PublishedPage> {
+  const apiCursor = String((page - 1) * 10)
+  const script = `(async () => {
+    try {
+      const host = location.hostname;
+      if (host !== 'juejin.cn' || /\\/(?:login|signin)(?:\\/|$)/i.test(location.pathname)) {
+        return { state: 'error', message: '稀土掘金登录已失效，请先登录账号' };
+      }
+
+      const meRes = await fetch('https://api.juejin.cn/user_api/v1/user/get', {
+        credentials: 'include',
+        signal: AbortSignal.timeout(10000),
+      }).catch(() => null);
+      if (!meRes || !meRes.ok) {
+        return { state: 'error', message: '稀土掘金用户信息接口请求失败' };
+      }
+      const me = await meRes.json().catch(() => null);
+      if (!me || me.err_no !== 0 || !me.data || !me.data.user_id) {
+        return { state: 'error', message: '稀土掘金登录已失效，请重新登录账号' };
+      }
+      const userId = String(me.data.user_id).trim();
+
+      const rows = [];
+      const seen = new Set();
+      let total = 0;
+      let hasMore = false;
+      const pushRow = (id, title, url, publishedAt, type, status) => {
+        const sid = String(id || '').trim();
+        const stitle = String(title || '').trim();
+        if (!/^\\d+$/.test(sid) || !stitle || seen.has(sid)) return;
+        seen.add(sid);
+        rows.push({
+          id: sid,
+          title: stitle,
+          url: url || null,
+          publishedAt: publishedAt ?? null,
+          type: type || '文章',
+          status: status || '已发布',
+        });
+      };
+
+      const listRes = await fetch('https://api.juejin.cn/content_api/v1/article/query_list', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ user_id: userId, sort_type: 2, cursor: ${JSON.stringify(apiCursor)} }),
+        signal: AbortSignal.timeout(12000),
+      }).catch(() => null);
+
+      if (listRes && listRes.ok) {
+        const payload = await listRes.json().catch(() => null);
+        if (payload && payload.err_no === 0) {
+          const data = Array.isArray(payload.data) ? payload.data : [];
+          for (const entry of data) {
+            const info = (entry && entry.article_info) || entry || {};
+            const aid = String((entry && entry.article_id) || info.article_id || '').trim();
+            const title = String(info.title || '').trim();
+            if (!aid || !title) continue;
+            const audit = Number(info.audit_status);
+            const verify = Number(info.verify_status);
+            let statusText = '已发布';
+            let url = 'https://juejin.cn/post/' + aid;
+            if (audit === 3) {
+              statusText = '审核未通过';
+              url = null;
+            } else if (audit === 1 || audit === 0 || (verify === 0 && audit !== 2)) {
+              statusText = '审核中';
+              url = null;
+            }
+            const ts = Number(info.ctime || info.mtime || 0);
+            const publishedAt = Number.isFinite(ts) && ts > 0 ? (ts < 1e12 ? ts * 1000 : ts) : null;
+            pushRow(aid, title, url, publishedAt, '文章', statusText);
+          }
+          if (typeof payload.count === 'number' && Number.isSafeInteger(payload.count) && payload.count >= 0) {
+            total = Math.max(total, payload.count);
+          }
+          if (payload.has_more === true) hasMore = true;
+        }
+      }
+
+      // 第 1 页补充扫描创作者中心渲染列表：覆盖尚未进入公开接口的「审核中 / 未通过」条目
+      if (${page} === 1) {
+        for (const a of Array.from(document.querySelectorAll('a[href*="/post/"]'))) {
+          const href = a.href || '';
+          const m = /juejin\\.cn\\/post\\/(\\d+)/.exec(href);
+          if (!m) continue;
+          const aid = m[1];
+          const title = (a.innerText || a.textContent || '').trim();
+          if (!title) continue;
+          const card = a.closest('li, .essay-list .item, [class*="article-item"], [class*="essay-item"], [class*="item"]');
+          const cardText = card ? (card.innerText || '') : '';
+          let statusText = '已发布';
+          let url = 'https://juejin.cn/post/' + aid;
+          if (/未通过|不通过|已下架|违规/.test(cardText)) {
+            statusText = '审核未通过';
+            url = null;
+          } else if (/审核中|待审核/.test(cardText)) {
+            statusText = '审核中';
+            url = null;
+          }
+          pushRow(aid, title, url, null, '文章', statusText);
+        }
+      }
+
+      total = Math.max(total, rows.length);
+      return { state: 'ready', listKnown: true, page: ${page}, rows: rows.slice(0, 50), total, hasMore };
+    } catch (e) {
+      return { state: 'error', message: (e && e.message) ? String(e.message) : '稀土掘金列表读取异常' };
+    }
+  })()`
+  const raw = await executeBounded(execute, script, 20000)
+  const response = object(raw)
+  if (!response || typeof response.state !== 'string') fail('malformed juejin execution result')
+  if (response.state === 'error') fail(string(response.message, 'juejin reader error'))
+  if (response.state !== 'ready') fail('unexpected juejin reader state')
+  return normalizeArticleContentPage('juejin', response, cursor)
+}
+
+/**
+ * 网易号内容管理列表抓取（https://mp.163.com/#/content-manage）。
+ * 从已渲染的卡片 DOM 中提取公开文章链接（https://www.163.com/dy/article/<docId>.html）、
+ * 标题、发布状态（已发布/审核中/未通过/待发布/处理失败）与创建时间。
+ */
+async function readNeteaseContentPage(
+  page: number,
+  cursor: string | undefined,
+  execute: (code: string) => Promise<unknown>,
+): Promise<PublishedPage> {
+  const script = `(async () => {
+    try {
+      const host = location.hostname;
+      if (host !== 'mp.163.com' || /\\/(?:login|signin)/i.test(location.pathname)) {
+        return { state: 'error', message: 'netease login required（请重新登录）' };
+      }
+      const startedAt = Date.now();
+      const deadline = startedAt + 10000;
+      while (Date.now() < deadline) {
+        if (document.querySelector('a[href*="163.com/dy/article/"]')) {
+          await new Promise(r => setTimeout(r, 300));
+          break;
+        }
+        const bodyText = (document.body && document.body.innerText) || '';
+        // 网易号内容管理页在 list.do 返回前会先闪现「0条内容 / 暂无数据」，需等至少 3 秒再接受空态
+        if (Date.now() - startedAt >= 3000 && (bodyText.includes('条内容') || bodyText.includes('暂无数据'))) {
+          break;
+        }
+        await new Promise(r => setTimeout(r, 350));
+      }
+      const bodyText = (document.body && document.body.innerText) || '';
+      if (/网易号登录|手机号登录/.test(bodyText) && !bodyText.includes('内容管理')) {
+        return { state: 'error', message: 'netease login required（请重新登录）' };
+      }
+      const countMatch = /(\\d+)\\s*条内容/.exec(bodyText);
+      const listKnown = Boolean(countMatch || bodyText.includes('暂无数据') || document.querySelector('a[href*="163.com/dy/article/"]'));
+      if (!listKnown) {
+        return { state: 'error', message: 'netease content list not ready' };
+      }
+      const seen = new Set();
+      const rows = [];
+      const pad = (n) => String(n).padStart(2, '0');
+      const now = new Date(Date.now() + 8 * 3600 * 1000);
+      const todayStr = now.getUTCFullYear() + '-' + pad(now.getUTCMonth() + 1) + '-' + pad(now.getUTCDate());
+      const links = Array.from(document.querySelectorAll('a[href*="163.com/dy/article/"]'));
+      for (const a of links) {
+        const href = String(a.href || '').trim();
+        const m = /163\\.com\\/dy\\/article\\/([A-Za-z0-9]+)\\.html/i.exec(href);
+        if (!m) continue;
+        const docId = m[1];
+        if (seen.has(docId)) continue;
+        seen.add(docId);
+        const title = String(a.textContent || '').replace(/\\s+/g, ' ').trim();
+        if (!title) continue;
+        let card = a;
+        for (let i = 0; i < 8 && card && card.parentElement; i++) {
+          card = card.parentElement;
+          const t = card.innerText || '';
+          if (t.includes('已发布') || t.includes('审核中') || t.includes('未通过') || t.includes('待发布') || t.includes('处理失败') || t.includes('创建于')) {
+            break;
+          }
+        }
+        const cardText = (card && card.innerText) || '';
+        let status = '已发布';
+        if (cardText.includes('未通过')) status = '未通过';
+        else if (cardText.includes('审核中')) status = '审核中';
+        else if (cardText.includes('待发布')) status = '待发布';
+        else if (cardText.includes('处理失败')) status = '处理失败';
+        else if (cardText.includes('已发布')) status = '已发布';
+        let publishedAt = null;
+        const fullTime = /(\\d{4}-\\d{2}-\\d{2}[ T]\\d{2}:\\d{2}(?::\\d{2})?)/.exec(cardText);
+        if (fullTime) {
+          publishedAt = fullTime[1];
+        } else {
+          const hm = /创建于\\s*(\\d{2}:\\d{2})/.exec(cardText);
+          if (hm) publishedAt = todayStr + ' ' + hm[1];
+        }
+        rows.push({
+          id: docId,
+          title,
+          url: 'https://www.163.com/dy/article/' + docId + '.html',
+          publishedAt,
+          type: '文章',
+          status,
+        });
+        if (rows.length >= 50) break;
+      }
+      const total = countMatch ? Number(countMatch[1]) : rows.length;
+      return {
+        state: 'ready',
+        listKnown: true,
+        page: ${page},
+        total,
+        hasMore: false,
+        rows,
+      };
+    } catch (e) {
+      return { state: 'error', message: String(e && e.message ? e.message : e) };
+    }
+  })()`
+  const raw = await executeBounded(execute, script, 15000)
+  const response = object(raw)
+  if (!response || typeof response.state !== 'string') fail('malformed netease execution result')
+  if (response.state === 'error') fail(string(response.message, 'netease reader error'))
+  if (response.state !== 'ready') fail('unexpected netease reader state')
+  return normalizeArticleContentPage('netease', response, cursor)
+}
+
 /** One bounded page, with opaque cursors. Blog园 enumerates 随笔 then 文章; Sohu uses rendered published-only pagination. */
 export async function readArticleContentPage(platform: string, cursor: string | undefined, execute: (code: string) => Promise<unknown>): Promise<PublishedPage> {
   supported(platform)
   const requested = parseCursor(platform, cursor)
+  if (platform === 'zhihu') {
+    return readZhihuContentPage(requested.page, cursor, execute)
+  }
+  if (platform === 'juejin') {
+    return readJuejinContentPage(requested.page, cursor, execute)
+  }
+  if (platform === 'netease') {
+    return readNeteaseContentPage(requested.page, cursor, execute)
+  }
   const code = `(${articlePageProbe.toString()})(${JSON.stringify({ platform, ...requested })})`
   const deadline = Date.now() + 30000
   let lastNavigationError = ''

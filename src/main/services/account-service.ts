@@ -3,6 +3,7 @@ import { getDb } from '../db'
 import { accounts, type Account, type NewAccount } from '../db/schema'
 import { SPECS } from '../platform/specs'
 import { sessionManager } from '../platform/session-manager'
+import { safeLoadURL } from '../platform/safe-load'
 import { readAccountProfile, PROFILE_FALLBACK_URLS, type AccountProfile } from '../platform/profile'
 
 const loginWaits = new Map<number, Promise<CheckResult>>()
@@ -197,7 +198,7 @@ export const accountService = {
         logger.info('account', `account=${id} ${m}`),
       )
       logger.info('account', `加载创作页 account=${id}`, target)
-      await win.loadURL(target)
+      await safeLoadURL(win, target)
 
       let url = win.webContents.getURL()
       let title = win.webContents.getTitle()
@@ -223,7 +224,7 @@ export const accountService = {
       if (!profile && state.online && fallbackUrl && !win.isDestroyed() && win.webContents.getURL() === url) {
         try {
           logger.info('account', `创作页无完整资料，读取账号首页 account=${id} platform=${acc.platform}`)
-          await win.loadURL(fallbackUrl)
+          await safeLoadURL(win, fallbackUrl)
           const fallbackPage = win.webContents.getURL()
           const deadline = Date.now() + 3000
           do {
@@ -316,7 +317,7 @@ export const accountService = {
     const target = url || spec.tokenUrl || spec.editorUrl
     logger.info('account', `现场抓取 account=${id} platform=${acc.platform} url=${target}`)
     try {
-      await win.loadURL(target)
+      await safeLoadURL(win, target)
       await new Promise((r) => setTimeout(r, waitMs))
       return await dumpScene(win, (m) => logger.info('account', `现场 account=${id} ${m}`), '现场', 600)
     } finally {
@@ -334,7 +335,7 @@ export const accountService = {
     const win = sessionManager.ensureWorker(acc)
     try {
       if (url) {
-        await win.loadURL(url)
+        await safeLoadURL(win, url)
         await new Promise((r) => setTimeout(r, waitMs))
       }
       logger.info('account', `DOM 查询 account=${id} code=${code.slice(0, 120)}`)
@@ -453,7 +454,7 @@ export const accountService = {
           const fallbackUrl = PROFILE_FALLBACK_URLS[spec.key]
           if (updated && fallbackUrl && !profileFallbackTried && Date.now() < deadline) {
             profileFallbackTried = true
-            await win.loadURL(fallbackUrl)
+            await safeLoadURL(win, fallbackUrl)
           }
           if (onlineSince === null) onlineSince = Date.now()
           if (Date.now() - onlineSince < PROFILE_GRACE_MS) continue

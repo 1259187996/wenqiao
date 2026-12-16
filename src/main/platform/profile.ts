@@ -16,6 +16,9 @@ export const PROFILE_FALLBACK_URLS: Partial<Record<PlatformKey, string>> = {
    * 走一次巡检就正常读到 yangyuyu）。后台编辑页有这个头部，用它补齐。
    */
   cnblogs: 'https://i.cnblogs.com/posts/edit',
+  /** 稀土掘金：扫码/验证码登录后常停在首页，跳创作者首页可通过 DOM + user_api/v1/user/get 稳定取到昵称和头像。 */
+  juejin: 'https://juejin.cn/creator/home',
+  netease: 'https://mp.163.com/#/home',
 }
 
 /** Account header selectors only: never fall back to arbitrary text/images in a feed. */
@@ -38,7 +41,15 @@ const PROFILE_SELECTORS: Record<PlatformKey, { nickname: string[]; avatar: strin
   },
   csdn: { nickname: ['#csdn-toolbar-profile-new .csdn-profile-nickName', '.user-profile .user-name'], avatar: ['#csdn-toolbar .toolbar-btn-avatar img', '#csdn-toolbar-profile-new .csdn-profile-avatar img', '.hasAvatar img', '.user-profile img.avatar'] },
   cnblogs: { nickname: ['#header_user_right .dropdown-toggle span', '.navbar-user-info .display-name'], avatar: ['#header_user_right img.avatar', '.navbar-user-info img.avatar'] },
+  juejin: {
+    nickname: ['.creator-header .user-name', '.user-info .username', '.user-card .user-name', '.main-header .avatar img[alt]'],
+    avatar: ['.creator-header img.avatar', '.main-header .avatar img', '.avatar-wrapper img.avatar', '.user-info img.avatar'],
+  },
   sohu: { nickname: ['.user-info-wrap .user-name'], avatar: ['.user-info-wrap img.user-pic'] },
+  netease: {
+    nickname: ['.homeV4__userInfo__tname .ellipse-1', '.homeV4__userInfo__tname', '.topBar__user > span'],
+    avatar: ['.topBar__user .avatar img', '.avatar.avatar__circle img', '.topBar__user img'],
+  },
   xiaohongshu: { nickname: ['.user-info .name-box', '.user-info .user-name', '.user-info .name'], avatar: ['.user-info img.user_avatar', '.user-info .avatar img'] },
   douyin: { nickname: ['#header-avatar .name-_lSSDc', '#header-avatar [class^="name-"]'], avatar: ['#header-avatar [class^="avatar-"]', '#header-avatar [style*="background-image"]'] },
   weixin_channels: { nickname: ['.finder-nickname', '.account-info .nickname', '.user-info .nickname'], avatar: ['img.finder-avatar', '.account-info img.avatar', '.user-info img.avatar'] },
@@ -70,7 +81,7 @@ export async function readAccountProfile(win: BrowserWindow, spec: PlatformSpec)
         if (!visible(el)) continue;
         let text = (el.textContent || el.getAttribute('title') || el.getAttribute('aria-label') || el.getAttribute('alt') || '').replace(/\\s+/g, ' ').trim();
         if (${JSON.stringify(spec.key)} === 'zhihu') text = text.replace(/^点击打开(.+)的主页$/, '$1');
-        if (text && text.length <= 100 && !/^(登录|注册|扫码登录|立即登录|未登录|退出登录|个人中心|创作中心|用户中心|--|login|sign in)$/i.test(text)) { nickname = text; break; }
+        if (text && text.length <= 100 && !/^(登录|注册|扫码登录|立即登录|未登录|退出登录|个人中心|创作中心|用户中心|互动消息|站内信|--|login|sign in)$/i.test(text)) { nickname = text; break; }
       }
       if (nickname) break;
     }
@@ -129,21 +140,23 @@ export async function readAccountProfile(win: BrowserWindow, spec: PlatformSpec)
     const identityEndpoint = platform === 'zhihu' ? 'https://www.zhihu.com/api/v4/me?include=email%2Caccount_status%2Cis_bind_phone%2Cis_destroy_waiting'
       : platform === 'toutiaohao' ? '/mp/agw/creator_center/user_info?app_id=1231'
       : platform === 'douyin' ? '/web/api/media/user/info/'
+      : platform === 'juejin' ? 'https://api.juejin.cn/user_api/v1/user/get'
       : platform === 'cnblogs' && location.hostname === 'i.cnblogs.com' ? '/api/user' : null;
     if (identityEndpoint) {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 2000);
       try {
-        const response = await fetch(identityEndpoint, { credentials: platform === 'zhihu' ? 'include' : 'same-origin', signal: controller.signal });
+        const response = await fetch(identityEndpoint, { credentials: (platform === 'zhihu' || platform === 'juejin') ? 'include' : 'same-origin', signal: controller.signal });
         if (!response.ok) return null;
         const user = await response.json();
         if (platform === 'toutiaohao' && user.code !== 0) return null;
         if (platform === 'douyin' && user.status_code !== 0) return null;
-        const rawName = platform === 'cnblogs' ? user.displayName : platform === 'douyin' ? user.user?.nickname : user.name;
-        const rawAvatar = platform === 'cnblogs' ? user.avatarName : platform === 'douyin' ? user.user?.avatar_larger?.url_list?.[0] : user.avatar_url;
+        if (platform === 'juejin' && user.err_no !== 0) return null;
+        const rawName = platform === 'cnblogs' ? user.displayName : platform === 'douyin' ? user.user?.nickname : platform === 'juejin' ? user.data?.user_name : user.name;
+        const rawAvatar = platform === 'cnblogs' ? user.avatarName : platform === 'douyin' ? user.user?.avatar_larger?.url_list?.[0] : platform === 'juejin' ? user.data?.avatar_large : user.avatar_url;
         const name = typeof rawName === 'string' ? rawName.trim() : '';
         const avatar = typeof rawAvatar === 'string' ? new URL(rawAvatar, location.href) : null;
-        const allowedAvatar = avatar && (platform === 'cnblogs' ? avatar.hostname === 'pic.cnblogs.com' : platform === 'zhihu' ? /(^|\\.)zhimg\\.com$/.test(avatar.hostname) : platform === 'douyin' ? /(^|\\.)douyinpic\\.com$/.test(avatar.hostname) : /(^|\\.)toutiaostatic\\.com$/.test(avatar.hostname));
+        const allowedAvatar = avatar && (platform === 'cnblogs' ? avatar.hostname === 'pic.cnblogs.com' : platform === 'zhihu' ? /(^|\\.)zhimg\\.com$/.test(avatar.hostname) : platform === 'douyin' ? /(^|\\.)douyinpic\\.com$/.test(avatar.hostname) : platform === 'juejin' ? /(^|\\.)(byteacctimg|byteimg|ibytedapm|pstatp|snssdk)\\.com$|(^|\\.)juejin\\.cn$/.test(avatar.hostname) : /(^|\\.)toutiaostatic\\.com$/.test(avatar.hostname));
         if (name && name.length <= 100 && name !== '--' && avatar && /^https?:$/.test(avatar.protocol) && allowedAvatar) return { nickname: name, avatarUrl: avatar.href };
       } catch {} finally { clearTimeout(timer); }
     }

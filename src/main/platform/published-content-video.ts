@@ -35,7 +35,7 @@ function publicLink(platform: string, value: unknown): string | null {
   try {
     const u = new URL(text(value))
     if (u.protocol !== 'https:' || u.username || u.password || u.port || u.search || u.hash) return null
-    if (platform === 'douyin' && ['www.iesdouyin.com', 'www.douyin.com'].includes(u.hostname) && /^\/(?:share\/(?:note|video)|video|note)\/\d+\/?$/.test(u.pathname)) return u.href
+    if (platform === 'douyin' && ['www.iesdouyin.com', 'www.douyin.com'].includes(u.hostname) && /^\/(?:share\/(?:note|video|article)|video|note|article)\/\d+\/?$/.test(u.pathname)) return u.href
     // A Channels URL is optional: never manufacture a URL from its opaque export ID.
     if (platform === 'weixin_channels' && u.hostname === 'channels.weixin.qq.com' && /^\/s\/[A-Za-z0-9_-]+$/.test(u.pathname)) return u.href
   } catch { /* No safe original public link is available. */ }
@@ -89,13 +89,16 @@ export function videoContentScript(platform: string, cursor?: string): string {
     };
     const safeId = value => typeof value === 'string' ? value : typeof value === 'number' && Number.isSafeInteger(value) ? String(value) : '';
     const douyinSnapshot = () => {
-      const cards = [...document.querySelectorAll('[class*="video-card-"]')].filter(n => /(?:^|\\s)video-card-[^\\s]+/.test(n.className) && n.querySelector('[class*="info-title-text-"]'));
+      const titleSel = '[class*="info-title-text-"], [class*="creator-work-card__title-"]';
+      const statusSel = '[class*="info-status-"], [class*="creator-work-card__status"], [class*="audit-status"]';
+      const badgeSel = '[class*="badge-"], [class*="creator-work-card__labels-"]';
+      const cards = [...document.querySelectorAll('[class*="video-card-"], [class*="creator-work-card-"]')].filter(n => (/(?:^|\\s)(?:video-card|creator-work-card)-[^\\s]+/.test(n.className)) && n.querySelector(titleSel));
       // Only outer card roots, not their cover/content/info descendants.
       const roots = cards.filter(n => !cards.some(p => p !== n && p.contains(n)));
       let hasMore;
       const items = roots.map(n => {
         let fiber = n[Object.keys(n).find(k => k.startsWith('__reactFiber'))], data;
-        for (let i = 0; fiber && i < 20; i++, fiber = fiber.return) {
+        for (let i = 0; fiber && i < 25; i++, fiber = fiber.return) {
           const props = fiber.memoizedProps;
           if (!data && props && props.data && props.data.aweme_id) data = props.data;
           if (props && typeof props.hasMore === 'boolean') hasMore = props.hasMore;
@@ -104,14 +107,14 @@ export function videoContentScript(platform: string, cursor?: string): string {
         let url = null, contentType = '';
         try {
           const u = new URL(data.share_url);
-          if (u.protocol === 'https:' && u.hostname === 'www.iesdouyin.com' && /^\\/share\\/(note|video)\\/\\d+\\/$/.test(u.pathname)) {
+          if (u.protocol === 'https:' && ['www.iesdouyin.com', 'www.douyin.com'].includes(u.hostname) && /^\\/(?:share\\/(?:note|video|article)|video|note|article)\\/\\d+\\/?$/.test(u.pathname)) {
             url = u.origin + u.pathname;
-            contentType = u.pathname.includes('/note/') ? '图文' : '视频';
+            contentType = u.pathname.includes('/note/') ? '图文' : u.pathname.includes('/article/') ? '文章' : '视频';
           }
         } catch {}
-        const badge = clean(n.querySelector('[class*="badge-"]')?.textContent);
+        const badge = clean(n.querySelector(badgeSel)?.textContent);
         if (!contentType) contentType = /^\\d+张$/.test(badge) ? '图文' : /^\\d+:\\d+/.test(badge) ? '视频' : String(data.aweme_type ?? '未知');
-        return { externalId: safeId(data.aweme_id), title: listTitle(data.item_title || n.querySelector('[class*="info-title-text-"]')?.textContent), url, publishedAt: typeof data.create_time === 'number' ? data.create_time : null, contentType, platformStatus: clean(n.querySelector('[class*="info-status-"]')?.textContent) || data.status_value };
+        return { externalId: safeId(data.aweme_id), title: listTitle(data.item_title || n.querySelector(titleSel)?.textContent), url, publishedAt: typeof data.create_time === 'number' ? data.create_time : null, contentType, platformStatus: clean(n.querySelector(statusSel)?.textContent) || data.status_value };
       });
       const body = document.body.innerText;
       const ended = body.includes('没有更多作品');

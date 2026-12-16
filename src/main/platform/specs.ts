@@ -14,6 +14,8 @@ export const SPECS: Record<PlatformKey, PlatformSpec> = {
   zhihu: {
     key: 'zhihu',
     name: '知乎',
+    supportedFormats: ['article', 'answer'],
+    defaultFormat: 'article',
     loginUrl: 'https://www.zhihu.com/signin',
     editorUrl: 'https://zhuanlan.zhihu.com/write',
     // ⚠️ 知乎标题最少 5 个字：标题太短时平台不报错、只静默存草稿，
@@ -30,7 +32,7 @@ export const SPECS: Record<PlatformKey, PlatformSpec> = {
     flatContent: true,
     selectors: {
       loginHint: ['url:/signin', 'url:zhihu.com/signin', 'url:/signup'],
-      loggedIn: ['url:zhuanlan.zhihu.com', 'url:www.zhihu.com/creator', '.ColumnPageHeader', 'text:写文章'],
+      loggedIn: ['url:zhuanlan.zhihu.com', 'url:www.zhihu.com/creator', '.ColumnPageHeader', '.AppHeader-profile', 'text:写文章'],
       qrcode: ['.qrcode', 'img[alt*="二维码"]', 'canvas.qrcode'],
       title: ['textarea[placeholder*="标题"]', 'input[placeholder*="标题"]', '.WriteIndex-titleInput'],
       content: ['div[contenteditable="true"]', '.public-DraftEditor-content'],
@@ -50,14 +52,24 @@ export const SPECS: Record<PlatformKey, PlatformSpec> = {
       sourceOption: ['.Popover-content button', '.Popover-content [role="option"]'],
       // 只用 placeholder 精确匹配：否则会误命中页面上的「选择语言」等无关输入框
       topicInput: ['input[placeholder*="话题"]', 'input[placeholder*="搜索"]', 'input[placeholder*="输入"]'],
+      // 知乎回答专用选择器（问题详情页 → 点「写回答」→ 填 Draft.js 编辑器 → 点「发布回答」）
+      answer: {
+        writeButton: ['button.QuestionHeader-writeAnswer', 'text:写回答', 'a[href*="#answer-form"]'],
+        editor: ['.AnswerForm-editor div[contenteditable="true"]', '.public-DraftEditor-content', 'div[contenteditable="true"]'],
+        submitButton: ['button.AnswerForm-submit', 'text:发布回答', 'text:提交回答'],
+        alreadyAnsweredHint: ['text:查看我的回答', 'text:编辑回答', 'text:已回答'],
+      },
     },
   },
 
   baijiahao: {
     key: 'baijiahao',
     name: '百家号',
+    supportedFormats: ['article'],
+    defaultFormat: 'article',
     loginUrl: 'https://baijiahao.baidu.com/',
-    editorUrl: 'https://baijiahao.baidu.com/builder/rc/edit',
+    // 直接打开 ?type=news，避免无参访问 /builder/rc/edit 时触发百家号前端跳转中止初始导航（ERR_ABORTED -3）
+    editorUrl: 'https://baijiahao.baidu.com/builder/rc/edit?type=news',
     contentListUrl: 'https://baijiahao.baidu.com/builder/rc/content?type=news',
     rules: { titleMax: 40, titleMin: 5, contentMin: 300, tagMax: 5, requireCover: true, needSummary: false },
     editorKind: 'contenteditable',
@@ -127,13 +139,16 @@ export const SPECS: Record<PlatformKey, PlatformSpec> = {
   toutiaohao: {
     key: 'toutiaohao',
     name: '头条号',
+    supportedFormats: ['article'],
+    defaultFormat: 'article',
     loginUrl: 'https://mp.toutiao.com/',
     // ⚠️ 实测（2026-10）：profile_v4/index 只是创作首页，没有编辑器。
     //    写文章页是 /profile_v4/graphic/publish（从首页点「文章」跳过去）。
     editorUrl: 'https://mp.toutiao.com/profile_v4/graphic/publish',
-    // ⚠️ 2026-11-21 真机：编辑页「展示封面」带红 `*`，是必填项。以前写 false，
-    //    封面失败也继续走，最后被平台以「必填未完成」拒绝，报成「只保存为草稿」。
-    rules: { titleMax: 30, titleMin: 5, contentMin: 300, tagMax: 5, requireCover: true, needSummary: false },
+    contentListUrl: 'https://mp.toutiao.com/profile_v4/manage/content/all',
+    // ⚠️ 2026-11-21 真机：编辑页「展示封面」带红 `*`，是必填项。
+    //    标题 placeholder 实测为「请输入文章标题（2～30个字）」（与 2026-12 调研对齐，titleMin=2）。
+    rules: { titleMax: 30, titleMin: 2, contentMin: 300, tagMax: 5, requireCover: true, needSummary: false },
     editorKind: 'contenteditable',
     selectors: {
       loginHint: ['url:/login', 'url:mp.toutiao.com/auth', 'url:passport'],
@@ -160,9 +175,9 @@ export const SPECS: Record<PlatformKey, PlatformSpec> = {
        *    结构性选择器放前面，精确命中那个 primary 按钮。
        */
       publishButton: [
+        'text:预览并发布',
         '.garr-footer-publish-content .byte-btn-primary',
         '.publish-footer .byte-btn-primary',
-        'text:预览并发布',
         'text:发布',
       ],
       // ⚠️ 2026-11-21 真机：这两个单选项都是红 `*` 必填，没选完「预览并发布」是禁用的。
@@ -199,16 +214,14 @@ export const SPECS: Record<PlatformKey, PlatformSpec> = {
       /**
        * 弹窗里的隐藏 file input。
        *
-       * ⚠️ 2026-11-21 用户提供的真实路径是 `/html/body/div[19]/...`，
-       *    说明这个弹窗是**动态挂到 body 下**的，不一定是 `.el-dialog__wrapper.select-dialog`
-       *    那套结构。所以第一条不能只认 select-dialog，否则「弹窗明明开了、
-       *    input 明明在」，findCoverInput 却一律返回 false，连 trySet 都不会被调用。
+       * ⚠️ 优先匹配封面弹窗内的 file input，避免编辑器工具栏自带的正文插图 input
+       *    抢先命中、把封面图误传到正文里。动态挂到 body 下的弹窗兜底用 accept*="image"。
        */
       cover: [
-        'input[type="file"][accept*="image"]',
         '.el-dialog__wrapper input[type="file"]',
-        '.upload-area input[type="file"]',
         '.el-dialog input[type="file"]',
+        '.upload-area input[type="file"]',
+        'input[type="file"][accept*="image"]',
       ],
       /**
        * 弹窗里的「本地上传」按钮（2026-11-21 用户截图确认）。
@@ -259,7 +272,9 @@ export const SPECS: Record<PlatformKey, PlatformSpec> = {
        *    这和 CSDN 是同一类错误：把不在弹窗里的按钮限定在弹窗里找。
        */
       confirmDialog: [],
-      confirmButton: ['.publish-btn-last', '.publish-btn', 'text:确认发布'],
+      // ⚠️ 只认精确文案「确认发布」，绝不写 .publish-btn-last（它与「预览并发布」共用同一个 class，
+      //    会导致确认阶段误把「预览并发布」当成「确认发布」点下去，真正变成「确认发布」后反而停住）。
+      confirmButton: ['text:确认发布'],
       /**
        * ⚠️ 不配 postConfirm（2026-11-21 用户实测确认）。
        *
@@ -289,14 +304,17 @@ export const SPECS: Record<PlatformKey, PlatformSpec> = {
        * `.publish-btn-last`（确认发布）就不存在了。它只活在预览态里。
        * `looksPublished` 会连测两次，稳定消失才认——单次测不到可能只是页面重绘。
        */
-      successHint: ['url:mp.toutiao.com/profile_v4/manage', 'text:发布成功', 'text:已发布'],
-      publishedGoneHint: ['.publish-btn-last', '.publish-btn'],
+      successHint: ['url:mp.toutiao.com/profile_v4/manage', 'text:提交成功', 'text:发布成功', 'text:已发布'],
+      publishedGoneHint: ['text:确认发布'],
+      articleLink: ['a[href*="toutiao.com/article/"]', 'a[href*="toutiao.com/item/"]', 'a[href*="preview_article"]'],
     },
   },
 
   gongzhonghao: {
     key: 'gongzhonghao',
     name: '微信公众号',
+    supportedFormats: ['article', 'image_text'],
+    defaultFormat: 'article',
     loginUrl: 'https://mp.weixin.qq.com/',
     // ⚠️ 必须带 token：公众号 /cgi-bin/* 页面缺 token 会直接返回「请重新登录」。
     //    token 登录后由服务端写在首页 URL 上，运行时先访问 tokenUrl 取到再拼进来。
@@ -306,6 +324,9 @@ export const SPECS: Record<PlatformKey, PlatformSpec> = {
     tokenUrl: 'https://mp.weixin.qq.com/',
     editorUrl:
       'https://mp.weixin.qq.com/cgi-bin/appmsg?t=media/appmsg_edit&action=edit&type=77&token={token}&lang=zh_CN',
+    imagePostEditorUrl:
+      'https://mp.weixin.qq.com/cgi-bin/appmsg?t=media/appmsg_edit_v2&action=edit&isNew=1&type=77&createType=8&token={token}&lang=zh_CN',
+    semiAutoPublish: true,
     rules: { titleMax: 64, titleMin: 1, contentMin: 0, tagMax: 0, requireCover: true, needSummary: true },
     editorKind: 'contenteditable',
     /**
@@ -366,6 +387,8 @@ export const SPECS: Record<PlatformKey, PlatformSpec> = {
   csdn: {
     key: 'csdn',
     name: 'CSDN',
+    supportedFormats: ['article'],
+    defaultFormat: 'article',
     loginUrl: 'https://passport.csdn.net/login',
     editorUrl: 'https://mp.csdn.net/mp_blog/creation/editor',
     contentListUrl: 'https://mp.csdn.net/mp_blog/manage/article',
@@ -384,8 +407,17 @@ export const SPECS: Record<PlatformKey, PlatformSpec> = {
       pasteContent: true,
       content: ['body.htmledit_views', 'body[contenteditable="true"]', 'body'],
       // CSDN 标签是必填项，输入区要点「添加文章标签」才展开
-      tagButton: ['text:添加文章标签', '.tag__btn-tag'],
-      tag: ['input[placeholder*="标签"]', '.tag__input input', 'input.tag-input', '.el-tag-input'],
+      tagButton: ['.tag__btn-tag', 'text:添加文章标签', '.mark_selection .tag__btn-tag'],
+      tag: [
+        '.mark_selection_box input',
+        '.el-popover input[placeholder*="Enter"]',
+        '.el-popover input[placeholder*="搜索"]',
+        'input[placeholder*="标签"]',
+        'input[placeholder*="Enter"]',
+        '.tag__input input',
+        'input.tag-input',
+        '.el-tag-input',
+      ],
       // 实测：发布按钮是 div.pub-btn（不是 button），外层还有一堆同文案容器，用 CSS 最稳
       publishButton: ['.pub-btn', 'text:发布文章', '.btn-blog-publish'],
       // ⚠️ 实测（2026-10）：点顶部「发布文章」只是展开右侧发文设置面板，
@@ -408,11 +440,14 @@ export const SPECS: Record<PlatformKey, PlatformSpec> = {
   cnblogs: {
     key: 'cnblogs',
     name: '博客园',
+    supportedFormats: ['article'],
+    defaultFormat: 'article',
     // ⚠️ 2026-11-21 实测：旧登录域 passport.cnblogs.com 已废弃，整站返回 502
     //    （nginx 的 Bad Gateway，博客园服务端自己的问题，不是网络或客户端）。
     //    站点已把登录迁到 account.cnblogs.com/signin，主站「登录」链接指的就是它。
     loginUrl: 'https://account.cnblogs.com/signin',
     editorUrl: 'https://i.cnblogs.com/posts/edit',
+    contentListUrl: 'https://i.cnblogs.com/posts',
     rules: { titleMax: 200, titleMin: 1, contentMin: 0, tagMax: 10, requireCover: false, needSummary: false },
     editorKind: 'contenteditable',
     selectors: {
@@ -430,6 +465,53 @@ export const SPECS: Record<PlatformKey, PlatformSpec> = {
       publishButton: ['#Editor_Edit_lkbPost', 'text:发布'],
       draftHint: ['url:i.cnblogs.com/posts/edit'],
       successHint: ['url:i.cnblogs.com/posts', 'text:发布成功', 'text:修改成功'],
+      articleLink: ['a.entry.post-title-appendix', 'a[href*="/p/"]', 'a[href*="/articles/"]'],
+    },
+  },
+
+  juejin: {
+    key: 'juejin',
+    name: '稀土掘金',
+    supportedFormats: ['article'],
+    defaultFormat: 'article',
+    loginUrl: 'https://juejin.cn/login',
+    editorUrl: 'https://juejin.cn/editor/drafts/new?v=2',
+    contentListUrl: 'https://juejin.cn/creator/content/article/essays',
+    rules: {
+      titleMax: 100,
+      titleMin: 1,
+      contentMin: 0,
+      tagMax: 3,
+      requireCover: false,
+      needSummary: true,
+    },
+    editorKind: 'textarea',
+    selectors: {
+      loginHint: ['url:juejin.cn/login', '.auth-modal-box .login-body', '.login-card', 'text:登录掘金畅享更多权益'],
+      loggedIn: [
+        'url:juejin.cn/editor/drafts',
+        'url:juejin.cn/creator',
+        '.bytemd',
+        'input.title-input',
+        '.main-header .avatar',
+        '.nav-item.menu .avatar',
+        '.creator-header .avatar',
+        '.avatar-wrapper',
+        '.user-avatar',
+        '.jj-avatar',
+        'a[href*="/user/"] img',
+      ],
+      qrcode: ['.qrcode-img img', 'img[src*="qrcode"]', '.login-qrcode canvas', '.qrcode canvas', '.qrcode'],
+      title: ['input.title-input', 'input[placeholder*="输入文章标题"]', 'input[placeholder*="标题"]'],
+      content: ['.bytemd-editor .CodeMirror', '.bytemd-editor textarea', '.cm-content', 'textarea'],
+      // 摘要与封面位于点击顶部「发布」后展开的 .panel 面板内，由 juejin-editor.ts 的 fillJuejinPublishPanel 统一填写
+      publishButton: ['.publish-popup button.xitu-btn', 'header .right-box button.xitu-btn', 'button.xitu-btn', 'text:发布'],
+      // 「确定并发布」仅存在于展开的发布面板内，直接定位确认按钮避免受面板外层类名改版影响
+      confirmDialog: [],
+      confirmButton: ['.publish-popup .panel .footer .ui-btn.btn.primary', '.panel .footer .ui-btn.btn.primary', '.panel button.primary', 'text:确定并发布'],
+      draftHint: ['url:juejin.cn/editor/drafts'],
+      successHint: ['url:juejin.cn/published', 'url:juejin.cn/post/'],
+      articleLink: ['a[href*="juejin.cn/post/"]', 'a[href^="/post/"]'],
     },
   },
 
@@ -439,6 +521,8 @@ export const SPECS: Record<PlatformKey, PlatformSpec> = {
   sohu: {
     key: 'sohu',
     name: '搜狐号',
+    supportedFormats: ['article'],
+    defaultFormat: 'article',
     loginUrl: 'https://mp.sohu.com/',
     editorUrl: 'https://mp.sohu.com/mpfe/v4/contentManagement/news/addarticle',
     /**
@@ -453,7 +537,7 @@ export const SPECS: Record<PlatformKey, PlatformSpec> = {
       landingUrl: 'https://mp.sohu.com/',
       entryLink: ['a[href*="addarticle"]', 'a[href*="contentManagement"]'],
     },
-    contentListUrl: 'https://mp.sohu.com/mpfe/v4/contentManagement/news/list',
+    contentListUrl: 'https://mp.sohu.com/mpfe/v4/contentManagement/first/page?newsType=1',
     // 实测（2026-10）：标题 5-72 字，摘要 120 字，正文是 Quill（.ql-editor）——
     // 直接改 DOM 会丢内容，必须走粘贴通道（和 CSDN 同类问题）。
     rules: { titleMax: 72, titleMin: 5, contentMin: 0, tagMax: 5, requireCover: true, needSummary: true },
@@ -489,9 +573,11 @@ export const SPECS: Record<PlatformKey, PlatformSpec> = {
        * 之前完全没配这项，日志上正文/封面/发布全部成功，最后却卡在草稿——
        * 根因就在这里，而不是我一度以为的「确认弹窗」。
        *
-       * 选「无需声明」是中性选择，不替用户勾「含有 AI 生成内容」这类表态。
+       * 非 AI 稿件默认选「无需声明」；若上游载荷标记 `aiGenerated: true`，
+       * `selectInlineDeclaration` 会优先匹配「含有 AI 生成内容 / AI 辅助创作」选项以符合 G3 法规，
+       * 页面未提供 AI 选项时才兜底选「无需声明」避免卡死在草稿箱。
        */
-      inlineDeclaration: ['.statement-row .info-radio-label', '.statement-row .el-radio__label', 'text:无需声明'],
+      inlineDeclaration: ['text:无需声明', '.statement-row .info-radio-label', '.statement-row .el-radio__label'],
       publishButton: ['li.publish-report-btn.active[report-attr*="content-button-commit"]'],
       /**
        * ⚠️ **不配** confirmButton（2026-11-21 用户实测纠正）。
@@ -507,9 +593,60 @@ export const SPECS: Record<PlatformKey, PlatformSpec> = {
     },
   },
 
+  netease: {
+    key: 'netease',
+    name: '网易号',
+    supportedFormats: ['article'],
+    defaultFormat: 'article',
+    loginUrl: 'https://mp.163.com/',
+    editorUrl: 'https://mp.163.com/#/article-publish',
+    contentListUrl: 'https://mp.163.com/#/content-manage',
+    rules: {
+      titleMax: 64,
+      titleMin: 5,
+      contentMin: 0,
+      tagMax: 5,
+      requireCover: false,
+      needSummary: false,
+    },
+    editorKind: 'contenteditable',
+    selectors: {
+      pasteContent: true,
+      loginHint: ['url:mp.163.com/login', 'url:reg.163.com', 'text:网易号登录', 'text:手机号登录'],
+      loggedIn: [
+        'textarea.netease-textarea',
+        '.public-DraftEditor-content',
+        '.article-post__content',
+        '.topBar__user',
+        '.homeV4__userInfo__tname',
+        'text:文章发布规范',
+        'text:内容管理',
+      ],
+      qrcode: ['img[src*="qrcode"]', '.qrcode-img img', 'canvas', '[class*="qrcode"]'],
+      title: [
+        'textarea.netease-textarea',
+        'textarea[placeholder*="请输入标题"]',
+        'input[placeholder*="标题"]',
+      ],
+      content: [
+        '.public-DraftEditor-content',
+        'div[contenteditable="true"]',
+      ],
+      // 网易号封面由 netease-editor.ts 的 configureNeteaseCover 按「有封面上传单图 / 无封面切自动」处理
+      publishButton: ['button.netease-button.primary_button', 'text:发布'],
+      // 无图文章点「发布」后会弹出「正文无图… [确认发布][继续编辑]」，仅在弹窗出现时点击「确认发布」
+      postConfirm: ['text:确认发布'],
+      draftHint: ['url:article-publish'],
+      successHint: ['url:content-manage', 'text:发布成功', 'text:提交成功'],
+      articleLink: ['a[href*="163.com/dy/article/"]', 'a[href*="c.m.163.com/news/a/"]'],
+    },
+  },
+
   xiaohongshu: {
     key: 'xiaohongshu',
     name: '小红书',
+    supportedFormats: ['image_text', 'video'],
+    defaultFormat: 'image_text',
     loginUrl: 'https://creator.xiaohongshu.com/',
     editorUrl: 'https://creator.xiaohongshu.com/publish/publish',
     /**
@@ -629,6 +766,8 @@ export const SPECS: Record<PlatformKey, PlatformSpec> = {
   douyin: {
     key: 'douyin',
     name: '抖音',
+    supportedFormats: ['image_text', 'video', 'article'],
+    defaultFormat: 'image_text',
     loginUrl: 'https://creator.douyin.com/',
     editorUrl: 'https://creator.douyin.com/creator-micro/content/upload',
     contentListUrl: 'https://creator.douyin.com/creator-micro/content/manage',
@@ -642,8 +781,19 @@ export const SPECS: Record<PlatformKey, PlatformSpec> = {
     rules: { titleMax: 30, titleMin: 1, contentMin: 0, articleContentMin: 101, tagMax: 5, requireCover: true, needSummary: false, coverFirst: true },
     editorKind: 'contenteditable',
     selectors: {
-      loginHint: ['url:creator.douyin.com/login', 'text:扫码登录'],
-      loggedIn: ['url:creator.douyin.com/creator-micro', 'text:发布视频', 'text:作品发布'],
+      loginHint: [
+        'url:creator.douyin.com/login',
+        'text:扫码登录',
+        'text:验证码登录',
+        'text:密码登录',
+        'text:手机号登录',
+        'text:抖音扫码登录',
+        'text:立即登录',
+        'text:我是创作者',
+      ],
+      // ⚠️ 不可用「发布视频 / 作品发布」这类宽泛文案：未登录的 creator.douyin.com 首页宣传区
+      //    本身就包含这些词，会导致 monitorLogin 误判已登录并在 8 秒宽限期后直接关掉登录窗。
+      loggedIn: ['url:creator.douyin.com/creator-micro', '#header-avatar'],
       qrcode: ['canvas', 'img[src*="qrcode"]', '[class*="qrcode"]'],
       // 默认是视频 tab，必须先切到图文
       preClick: ['text:发布图文'],
@@ -746,13 +896,15 @@ export const SPECS: Record<PlatformKey, PlatformSpec> = {
   weixin_channels: {
     key: 'weixin_channels',
     name: '视频号',
+    supportedFormats: ['video'],
+    defaultFormat: 'video',
     loginUrl: 'https://channels.weixin.qq.com/',
     editorUrl: 'https://channels.weixin.qq.com/platform/post/create',
     contentListUrl: 'https://channels.weixin.qq.com/platform/post/list',
-    // ⚠️ 视频号同样只收视频
+    // ⚠️ 视频号同样只收视频；短标题官方硬限 6–16 字（与 2026-12 调研对齐）
     rules: {
-      titleMax: 30,
-      titleMin: 1,
+      titleMax: 16,
+      titleMin: 6,
       contentMin: 0,
       tagMax: 5,
       requireCover: false,
@@ -777,6 +929,7 @@ export const SPECS: Record<PlatformKey, PlatformSpec> = {
        * 配置在这里的直接意义：让 `validateFor` 不再对视频号给出
        * 「暂不支持视频发布」，也让执行器有地方塞文件——否则它只能报错。
        */
+      videoButton: ['text:上传视频', '.upload-content', '.post-upload-wrap'],
       video: [
         'input[type="file"][accept*="video/mp4"]',
         'input[type="file"][accept*="video"]',

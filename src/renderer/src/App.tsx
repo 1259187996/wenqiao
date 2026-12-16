@@ -1,63 +1,138 @@
-import { createContext, useCallback, useContext, useState } from 'react'
+import { useCallback, useState } from 'react'
+import { MessagePlugin, Tooltip } from 'tdesign-react'
+import {
+  IconFileText,
+  IconLayoutSidebarLeftCollapse,
+  IconLayoutSidebarLeftExpand,
+  IconSend,
+  IconSettings,
+  IconUsers,
+} from '@tabler/icons-react'
+import Dispatch from './pages/Dispatch'
 import Articles from './pages/Articles'
 import Accounts from './pages/Accounts'
-import Dispatch from './pages/Dispatch'
-import { call, isPreviewMode } from './lib/api'
-import Icon from './lib/Icon'
-import Settings from './pages/Settings'
-import { NavigationProvider, useNavigation } from './lib/navigation'
+import { Settings } from './pages/Settings'
+import brandLogo from './assets/logo.png'
 import './shell.css'
+import './resource-pages.css'
 
-type Tab = 'articles' | 'accounts' | 'dispatch' | 'settings'
-const TABS: ReadonlyArray<{ key: Tab; label: string; description: string; icon: 'article' | 'accounts' | 'send' | 'settings' }> = [
-  { key: 'articles', label: '内容', description: '撰写、编辑与保存要发布的文章', icon: 'article' },
-  { key: 'accounts', label: '账号', description: '管理本机的平台登录身份', icon: 'accounts' },
-  { key: 'dispatch', label: '发布', description: '把文章分发到已登录的平台账号', icon: 'send' },
-  { key: 'settings', label: '设置', description: '工作台连接与本机环境', icon: 'settings' },
-]
-const ToastCtx = createContext<(msg: string, kind?: 'err' | 'ok') => void>(() => {})
-export const useToast = () => useContext(ToastCtx)
+type Tab = 'publish' | 'articles' | 'accounts' | 'settings'
 
-/** 由 vite define 注入，取自 package.json。 */
-declare const __APP_VERSION__: string
-const APP_VERSION = `v${__APP_VERSION__}`
-/** 侧边栏与空状态共用的品牌标，打包后从 dist/renderer 直接引用。 */
-const APP_LOGO = new URL('./assets/logo.png', import.meta.url).href
-
-export default function App() {
-  return <NavigationProvider><Workspace /></NavigationProvider>
+/** 兼容页面导出的全局轻提示 hook（统一委托给 TDesign MessagePlugin）。 */
+export function useToast() {
+  return (text: string, type: 'info' | 'success' | 'error' | 'warning' | 'ok' | 'err' = 'info') => {
+    if (type === 'success' || type === 'ok') void MessagePlugin.success(text)
+    else if (type === 'error' || type === 'err') void MessagePlugin.error(text)
+    else if (type === 'warning') void MessagePlugin.warning(text)
+    else void MessagePlugin.info(text)
+  }
 }
-function Workspace() {
-  const navigation = useNavigation()
-  const [tab, setTab] = useState<Tab>('articles')
-  const [toast, setToast] = useState<{ msg: string; kind: 'err' | 'ok' } | null>(null)
-  const show = useCallback((msg: string, kind: 'err' | 'ok' = 'err') => {
-    setToast({ msg, kind })
-    window.setTimeout(() => setToast((t) => (t?.msg === msg ? null : t)), kind === 'err' ? 9000 : 3500)
+
+const NAV: Array<{ key: Tab; label: string; icon: typeof IconSend }> = [
+  { key: 'publish', label: '发布中心', icon: IconSend },
+  { key: 'articles', label: '文章管理', icon: IconFileText },
+  { key: 'accounts', label: '账号管理', icon: IconUsers },
+  { key: 'settings', label: '客户端设置', icon: IconSettings },
+]
+
+export function App() {
+  const [tab, setTab] = useState<Tab>('publish')
+  const [collapsed, setCollapsed] = useState(false)
+  const [publishArticleId, setPublishArticleId] = useState<number | null>(null)
+
+  const handlePublishArticle = useCallback((articleId: number) => {
+    setPublishArticleId(articleId)
+    setTab('publish')
   }, [])
-  const openLogs = () => { void call('meta:openLogDir').catch(e => show(`打开日志目录失败：${e instanceof Error ? e.message : e}`)) }
-  const navigate = (next: Tab) => navigation.request(() => setTab(next))
-  const current = TABS.find(t => t.key === tab)
-  return <ToastCtx.Provider value={show}>
-    <div className="app">
-      <aside className="sidebar">
-        <div className="brand"><span className="brand-mark"><img src={APP_LOGO} alt="" width={24} height={24} /></span><div><strong>文桥</strong><small>内容分发工作台</small></div></div>
-        <div className="nav-label">工作空间</div>
-        <nav aria-label="主导航">{TABS.filter(t => t.key !== 'settings').map(t => <button key={t.key} className={`nav-item ${tab === t.key ? 'active' : ''}`} aria-current={tab === t.key ? 'page' : undefined} onClick={() => navigate(t.key)}><Icon name={t.icon} /><span>{t.label}</span></button>)}</nav>
-        <div className="sidebar-settings"><button className={`nav-item ${tab === 'settings' ? 'active' : ''}`} onClick={() => navigate('settings')}><Icon name="settings" /><span>设置</span></button></div>
-        <div className="sidebar-bottom sidebar-version"><strong>文桥</strong><small>{APP_VERSION} · 本地工作空间</small></div>
+
+  const consumePublishArticle = useCallback(() => {
+    setPublishArticleId(null)
+  }, [])
+
+  const currentNav = NAV.find((n) => n.key === tab) ?? NAV[0]
+
+  return (
+    <div className="wq-shell">
+      <aside className={`wq-sidebar ${collapsed ? 'is-collapsed' : ''}`}>
+        <div className="wq-sidebar-head">
+          <div className="wq-brand-logo">
+            <img src={brandLogo} alt="文桥" />
+          </div>
+          {!collapsed && (
+            <div className="wq-brand-copy">
+              <strong>文桥</strong>
+              <small>本地多平台内容分发台</small>
+            </div>
+          )}
+        </div>
+
+        <div className="wq-sidebar-body">
+          <div className="wq-nav-group">
+            {!collapsed && <div className="wq-nav-group-label">工作台</div>}
+            {NAV.map((item) => {
+              const Icon = item.icon
+              const active = tab === item.key
+              return (
+                <Tooltip
+                  key={item.key}
+                  content={item.label}
+                  placement="right"
+                  disabled={!collapsed}
+                >
+                  <button
+                    type="button"
+                    className={`wq-nav-btn ${active ? 'is-active' : ''}`}
+                    onClick={() => setTab(item.key)}
+                  >
+                    <Icon size={18} stroke={1.85} className="wq-nav-icon" />
+                    {!collapsed && <span className="wq-nav-label">{item.label}</span>}
+                  </button>
+                </Tooltip>
+              )
+            })}
+          </div>
+        </div>
       </aside>
-      <div className="workspace">
-        <header className="app-header"><span>文桥</span><Icon name="chevron" size={13} /><strong>{current?.label}</strong><span className="header-mode">{isPreviewMode ? '浏览器预览' : '桌面客户端'}</span></header>
-        <main className="main">
-          {tab === 'articles' && <Articles />}
+
+      <div className="wq-workspace">
+        <header className="wq-topbar">
+          <button
+            type="button"
+            className="wq-sidebar-toggle"
+            onClick={() => setCollapsed((c) => !c)}
+            aria-label={collapsed ? '展开侧边栏' : '收起侧边栏'}
+          >
+            {collapsed ? <IconLayoutSidebarLeftExpand size={18} /> : <IconLayoutSidebarLeftCollapse size={18} />}
+          </button>
+          <span className="wq-topbar-divider" />
+          <div className="wq-breadcrumb">
+            <span className="wq-breadcrumb-root">文桥</span>
+            <span className="wq-breadcrumb-sep">/</span>
+            <span className="wq-breadcrumb-current">{currentNav.label}</span>
+          </div>
+
+          <div className="wq-topbar-right">
+            <div className="wq-status-pill is-local">
+              <span className="wq-status-dot" />
+              <span>本地独立运行</span>
+            </div>
+          </div>
+        </header>
+
+        <main className="wq-main">
+          {tab === 'publish' && (
+            <Dispatch
+              initialArticleId={publishArticleId}
+              onConsumeInitialArticle={consumePublishArticle}
+            />
+          )}
+          {tab === 'articles' && <Articles onPublishArticle={handlePublishArticle} />}
           {tab === 'accounts' && <Accounts />}
-          {tab === 'dispatch' && <Dispatch />}
           {tab === 'settings' && <Settings />}
         </main>
-        {!isPreviewMode && <footer className="footer"><button className="text-button" onClick={openLogs}><Icon name="log" size={14} />打开日志目录</button><span>本机保存 · 不自动执行发布</span></footer>}
       </div>
-      {toast && <div role="status" className={`toast ${toast.kind === 'err' ? 'toast-err' : 'toast-ok'}`}><span>{toast.msg}</span><button className="icon-button" aria-label="关闭提示" onClick={() => setToast(null)}><Icon name="close" size={16} /></button></div>}
     </div>
-  </ToastCtx.Provider>
+  )
 }
+
+export default App

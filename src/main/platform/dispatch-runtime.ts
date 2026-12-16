@@ -17,16 +17,23 @@ export function isDispatchRuntimeError(error: unknown): error is DispatchRuntime
 const pageAbort = new WeakMap<object, (error: DispatchRuntimeError) => void>()
 
 /** Main-process bound for legacy/diagnostic calls, even without an attempt runtime. */
-export async function boundedPageCall<T>(work: () => Promise<T>, timeoutMs = 5000): Promise<T> {
+export async function boundedPageCall<T>(
+  work: () => Promise<T>,
+  timeoutMs = 15000,
+  opts: { abortOnTimeout?: boolean } = {},
+): Promise<T> {
+  const abortOnTimeout = opts.abortOnTimeout ?? true
   let timer: ReturnType<typeof setTimeout> | undefined
   try {
     const pending = work()
+    // 诊断调用不熔断运行时时，底层 Promise 仍可能在晚些时候 reject，提前挂空 catch 避免未处理异常
+    void pending.catch(() => {})
     return await Promise.race([
       pending,
       new Promise<never>((_, reject) => {
         timer = setTimeout(() => {
           const error = new DispatchRuntimeError('page_timeout', `页面调用超时（${timeoutMs}ms）`)
-          pageAbort.get(pending)?.(error)
+          if (abortOnTimeout) pageAbort.get(pending)?.(error)
           reject(error)
         }, timeoutMs)
       }),
@@ -60,7 +67,7 @@ export class DispatchRuntime {
     } = {},
   ) {
     this.timeoutMs = this.validTimeout(options.timeoutMs, 180000)
-    this.callTimeoutMs = this.validTimeout(options.callTimeoutMs, 5000)
+    this.callTimeoutMs = this.validTimeout(options.callTimeoutMs, 15000)
     this.window = this.guard(win)
   }
 
@@ -163,7 +170,17 @@ export class DispatchRuntime {
             // navigation, insertText and debugger.sendCommand. Sync IO is checked too.
             const result: unknown = Reflect.apply(value, raw, args)
             if (result && typeof (result as PromiseLike<unknown>).then === 'function') {
-              const settled = Promise.resolve(result as PromiseLike<unknown>).then(value => this.guardValue(value))
+              const rawPromise =
+                key === 'loadURL' && process.versions.electron
+                  ? Promise.resolve(result as PromiseLike<unknown>).catch(async (err) => {
+                      // 脱离 Chromium did-fail-load C++ 回调栈，避免上层 catch 同步 destroy() 触发 -36861 闪退
+                      if (!this.failure && !isDispatchRuntimeError(err)) {
+                        await new Promise((resolve) => setTimeout(resolve, 60))
+                      }
+                      throw err
+                    })
+                  : Promise.resolve(result as PromiseLike<unknown>)
+              const settled = rawPromise.then(value => this.guardValue(value))
               // Even synchronous revocation inside an Electron mock/callback must not
               // leave the original late-rejecting operation without a handler.
               void settled.catch(() => {})

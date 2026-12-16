@@ -9,16 +9,24 @@ import { eq } from 'drizzle-orm'
 import { getDb } from '../db'
 import { accounts, articles } from '../db/schema'
 import { accountService } from '../services/account-service'
-import { articleService } from '../services/article-service'
+import { articleService, serializeImagesJson } from '../services/article-service'
 import { dispatchService } from '../services/dispatch-service'
-import { validateFor } from '../services/dispatch-validation'
+import { resolveCarrier, validateFor } from '../services/dispatch-validation'
 import { checkAllAndSync, getLoginWatchState } from '../services/login-watch'
 import { PLATFORM_KEYS, SPECS } from '../platform/specs'
+import { searchZhihuQuestionsWithAccount } from '../platform/zhihu-answer'
+import { topicKeywords } from '../platform/topic-keywords'
 import { fromRemotePlatform } from '../platform/remote-keys'
-import type { PlatformKey } from '../platform/types'
+import type { ContentCarrier, PlatformKey } from '../platform/types'
 import { logger } from '../utils/logger'
 import { emit } from './events'
-import { downloadToTemp, downloadVideoToTemp, generateTitleCover } from './media'
+import {
+  downloadImagesToTemp,
+  downloadToTemp,
+  downloadVideoToTemp,
+  generateTitleCover,
+  localizeInlineImages,
+} from './media'
 import { displayNameOf, toHubAccount, toHubArticle, toHubDistribution, toHubPlatform } from './serialize'
 
 export interface CommandResult {
@@ -48,6 +56,14 @@ function asString(value: unknown, field: string, { max = 20_000, optional = fals
   if (typeof value !== 'string') throw new Error(`${field} 必须是字符串`)
   if (value.length > max) throw new Error(`${field} 过长（上限 ${max} 字符）`)
   return value
+}
+
+/** 逗号/空格分隔的标签串里有几个真标签（空串、纯空白不算）。 */
+function countTags(tags: string | null | undefined): number {
+  return (tags ?? '')
+    .split(/[,，\s]+/)
+    .map((t) => t.trim())
+    .filter(Boolean).length
 }
 
 function asPlatform(value: unknown): PlatformKey {
@@ -382,6 +398,15 @@ async function publishDispatch(payload: Payload): Promise<CommandResult> {
   const coverUrl = asString(payload.coverUrl, 'coverUrl', { optional: true, max: 2000 })
   /** 视频公网地址：下载成本地文件后再交给执行器，不把二进制塞进 JSON。 */
   const videoUrl = asString(payload.videoUrl, 'videoUrl', { optional: true, max: 2000 })
+  const rawFormat = asString(payload.format, 'format', { optional: true, max: 32 })
+  const targetUrl = asString(payload.targetUrl, 'targetUrl', { optional: true, max: 4000 })
+  const targetQuery = asString(payload.targetQuery, 'targetQuery', { optional: true, max: 200 })
+  const rawImageUrls = Array.isArray(payload.imageUrls)
+    ? payload.imageUrls.filter((u): u is string => typeof u === 'string' && u.trim().length > 0)
+    : []
+  const rawInlineImages = Array.isArray(payload.inlineImages)
+    ? (payload.inlineImages as Array<{ ref: string; url: string; alt?: string }>)
+    : []
   const scheduledAt =
     payload.scheduledAt === undefined || payload.scheduledAt === null
       ? undefined
@@ -395,23 +420,49 @@ async function publishDispatch(payload: Payload): Promise<CommandResult> {
     )
   }
 
+  const platformKey = account.platform as PlatformKey
+  const spec = SPECS[platformKey]
+  const carrier: ContentCarrier = resolveCarrier(
+    {
+      format: rawFormat,
+      form: typeof payload.form === 'string' ? payload.form : null,
+      videoPath: videoUrl ? 'pending' : null,
+      imagePaths: rawImageUrls.length > 0 ? rawImageUrls : null,
+    },
+    platformKey,
+  )
+
+  let effectiveTags = tags
+  if (spec.rules.tagRequired && countTags(tags) === 0) {
+    const derived = topicKeywords({ title, tags })
+    if (derived.length > 0) {
+      effectiveTags = derived.join(',')
+      logger.info('hub', `网页没带标签，按标题补成「${effectiveTags}」（${spec.name} 要求至少一个）`)
+    }
+  }
+
+  // 下载图集图片（image_text）
+  const imagePaths = await downloadImagesToTemp(rawImageUrls)
+
+  // 本地化正文内嵌图片（图文混排）
+  const localized = await localizeInlineImages(content, rawInlineImages)
+
   let coverPath: string | undefined
   if (coverUrl) {
     const file = await downloadToTemp(coverUrl, 'cover')
     if (file) coverPath = file
   }
+  if (!coverPath && imagePaths.length > 0) {
+    coverPath = imagePaths[0]
+  }
   // 网页没给封面、或给了但下载失败时自己画一张：百家号这类平台把封面列为必填，
   // 缺了就整篇发不出去，而"没有封面"通常只是客户忘了传，不该让发布卡在这里。
-  if (!coverPath) {
+  if (!coverPath && carrier !== 'video' && carrier !== 'answer') {
     coverPath = (await generateTitleCover(title, '文桥')) ?? undefined
   }
 
   /**
    * 视频不能像封面那样兜底。
-   *
-   * 封面缺了可以画一张，视频缺了没有任何办法「生成」——一旦下载失败就什么都发不出去。
-   * 所以这里必须硬失败：宁可让网页收到一条明确的错误，也不要开一次浏览器、
-   * 填完内容、最后卡在发布按钮上。
    */
   let videoPath: string | undefined
   if (videoUrl) {
@@ -425,26 +476,37 @@ async function publishDispatch(payload: Payload): Promise<CommandResult> {
     videoPath = file
   }
 
+  const imagesJson = serializeImagesJson(imagePaths)
   const body = {
     title,
-    content,
+    content: localized.content,
     summary,
-    tags,
+    tags: effectiveTags,
+    format: carrier,
+    imagesJson,
+    targetUrl,
+    targetQuery,
     ...(coverPath ? { coverPath } : {}),
     ...(videoPath ? { videoPath } : {}),
   }
-  /**
-   * 内容不合规就别建任务。
-   *
-   * `validateFor` 本来在 `execute()` 里也会跑一遍，但那时任务已经建好、已经排进队列了：
-   * 网页看到的是「创建成功 → 秒失败」，列表里多一条永远发不出去的行，而且它会挡住同一篇
-   * 文章在这个账号上的下一次发布。字数不够、缺标签、缺封面这类问题在下载完封面/视频之后
-   * 就完全可判，提前拦掉最省事——网页直接收到一条能照着改的错误。
-   */
-  const prepared = { title, content, summary, tags, coverPath, videoPath }
-  const problems = validateFor({ ...prepared, form: payload.form as string | undefined }, account.platform as PlatformKey)
+
+  const prepared = {
+    title,
+    content: localized.content,
+    summary,
+    tags: effectiveTags,
+    format: carrier,
+    coverPath,
+    imagesJson,
+    imagePaths,
+    videoPath,
+    targetUrl,
+    targetQuery,
+  }
+  const problems = validateFor({ ...prepared, form: payload.form as string | undefined }, platformKey)
+    .filter((msg) => !(spec.semiAutoPublish && msg.includes('封面')))
   if (problems.length > 0) {
-    return fail('bad_request', `${SPECS[account.platform as PlatformKey].name}：${problems.join('；')}`)
+    return fail('bad_request', `${spec.name}：${problems.join('；')}`)
   }
 
   const existing = articleService.getByRemoteId(assetId)
@@ -602,6 +664,14 @@ async function queueNudge(payload: Payload): Promise<CommandResult> {
   }
 }
 
+async function zhihuSearchQuestions(payload: Payload): Promise<CommandResult> {
+  const query = asString(payload.query, 'query', { max: 200 })!
+  const limit =
+    payload.limit === undefined || payload.limit === null ? 10 : Math.min(20, Math.max(1, asInt(payload.limit, 'limit')))
+  const res = await searchZhihuQuestionsWithAccount(query, { limit })
+  return { ok: true, data: res }
+}
+
 // ---------- 分发入口 ----------
 
 const handlers: Record<
@@ -622,6 +692,7 @@ const handlers: Record<
   'publish.retry': publishRetry,
   'publish.confirm': publishConfirm,
   'dispatch.runDue': queueNudge,
+  'zhihu.searchQuestions': zhihuSearchQuestions,
 }
 
 export const COMMAND_NAMES = Object.keys(handlers)

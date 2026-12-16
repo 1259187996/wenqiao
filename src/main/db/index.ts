@@ -137,6 +137,19 @@ export function getDb() {
   if (!articleColumns.some((column) => column.name === 'form')) {
     sqlite.exec('ALTER TABLE articles ADD COLUMN form TEXT')
   }
+  /** 统一内容载体（article/image_text/video/answer）、图集路径数组、问答目标链接与搜索词。 */
+  if (!articleColumns.some((column) => column.name === 'format')) {
+    sqlite.exec('ALTER TABLE articles ADD COLUMN format TEXT')
+  }
+  if (!articleColumns.some((column) => column.name === 'images_json')) {
+    sqlite.exec('ALTER TABLE articles ADD COLUMN images_json TEXT')
+  }
+  if (!articleColumns.some((column) => column.name === 'target_url')) {
+    sqlite.exec('ALTER TABLE articles ADD COLUMN target_url TEXT')
+  }
+  if (!articleColumns.some((column) => column.name === 'target_query')) {
+    sqlite.exec('ALTER TABLE articles ADD COLUMN target_query TEXT')
+  }
   sqlite.exec('CREATE INDEX IF NOT EXISTS idx_articles_remote ON articles(remote_article_id)')
 
   /**

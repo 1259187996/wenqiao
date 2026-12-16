@@ -36,7 +36,46 @@ async function mount(t, initial = row()) {
     if (channel === 'dispatch:list') return Promise.resolve(h.rows)
     return Promise.resolve(h.rows[0])
   }
-  const context = vm.createContext({ ...React, _jsx: jsx.jsx, _jsxs: jsx.jsxs, _Fragment: jsx.Fragment, call, setInterval: callback => { h.poll = callback; return 1 }, clearInterval() {}, console, URL })
+  const MockIcon = () => null
+  const MockButton = ({ children, icon, suffix, loading, theme, variant, size, shape, ...props }) =>
+    React.createElement('button', { type: 'button', ...props }, children)
+  const MockTag = ({ children }) => React.createElement('span', null, children)
+  const MockAlert = ({ title, message }) => React.createElement('div', null, title, message)
+  const MockDialog = ({ visible, header, footer, children }) =>
+    visible ? React.createElement('div', { role: 'dialog' }, React.createElement('h2', null, header), children, footer) : null
+  const MockEmpty = ({ description, action }) => React.createElement('div', null, description, action)
+  const MockSkeleton = () => React.createElement('div', null)
+  const ContentPageHeader = ({ title, subtitle, actions, metrics }) =>
+    React.createElement('header', null, React.createElement('h1', null, title), subtitle, actions, metrics?.map(m => React.createElement('span', { key: m.label }, m.label, m.value)))
+  const ContentCard = ({ title, subtitle, extra, children }) =>
+    React.createElement('section', null, title, subtitle, extra, children)
+  const PlatformMark = () => null
+  const context = vm.createContext({
+    ...React,
+    _jsx: jsx.jsx,
+    _jsxs: jsx.jsxs,
+    _Fragment: jsx.Fragment,
+    call,
+    setInterval: callback => { h.poll = callback; return 1 },
+    clearInterval() {},
+    console,
+    URL,
+    Alert: MockAlert,
+    Button: MockButton,
+    Dialog: MockDialog,
+    Empty: MockEmpty,
+    Skeleton: MockSkeleton,
+    Tag: MockTag,
+    ContentPageHeader,
+    ContentCard,
+    PlatformMark,
+    IconArrowLeft: MockIcon,
+    IconExternalLink: MockIcon,
+    IconPlayerPlay: MockIcon,
+    IconPlus: MockIcon,
+    IconRefresh: MockIcon,
+    IconSend: MockIcon,
+  })
   vm.runInContext(await code(), context)
   const container = window.document.getElementById('root'), root = createRoot(container)
   await React.act(async () => root.render(React.createElement(context.DispatchUnderTest)))

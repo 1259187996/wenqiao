@@ -1,6 +1,7 @@
 import type { Account } from '../db/schema'
 import type { PublishedItem, PublishedPage } from './published-content-types'
 import { sessionManager } from './session-manager'
+import { safeLoadURL } from './safe-load'
 import { CONTENT_PLATFORMS } from '../../shared/published-content-policy'
 import { ARTICLE_CONTENT_HOMES, readArticleContentPage } from './published-content-articles'
 import { SOCIAL_CONTENT_HOMES, readSocialContentPage } from './published-content-social'
@@ -27,6 +28,17 @@ function date(value: unknown): number | null {
 }
 function web(value: unknown): string | null {
   try { const u = new URL(text(value)); if (!['https:', 'http:'].includes(u.protocol) || u.username || u.password || u.port) return null; u.protocol = 'https:'; return u.href } catch { return null }
+}
+function toutiaoCanonicalUrl(rawUrl: string | null): string | null {
+  if (!rawUrl) return null
+  try {
+    const u = new URL(rawUrl)
+    if (!/(^|\.)toutiao\.com$/i.test(u.hostname)) return rawUrl
+    if (/^\/(?:article\/|item\/|i|a)\d+/.test(u.pathname)) return rawUrl
+    const pid = u.searchParams.get('pgc_id') ?? u.searchParams.get('item_id') ?? u.searchParams.get('article_id') ?? ''
+    if (/^\d{10,}$/.test(pid)) return `https://www.toutiao.com/article/${pid}/`
+  } catch { /* ignore */ }
+  return rawUrl
 }
 export function normalizePublishedPage(platform: string, raw: unknown, cursor: string): PublishedPage {
   const d = obj(raw)
@@ -55,7 +67,15 @@ export function normalizePublishedPage(platform: string, raw: unknown, cursor: s
       r = obj(obj(JSON.parse(text(origin))).ArticleAttr)
       const actions = r.ActionUrls ? obj(r.ActionUrls) : {}
       const desktop = actions['2'] ? obj(actions['2']) : {}
-      return { externalId: id(r.Gid), title: text(r.Title), url: web(desktop.Share), coverUrl: r.CoverImage ? web(obj(r.CoverImage).ImageURL) : null, publishedAt: date(r.ShowTime), contentType: text(r.TypeDesc) || '文章', platformStatus: text(r.StatusDesc) || '未知' }
+      const gid = id(r.Gid)
+      const statusDesc = text(r.StatusDesc) || '未知'
+      const rawShare = web(desktop.Share)
+      const shareUrl = toutiaoCanonicalUrl(rawShare)
+      // 头条号审核通过/已展示但 Share 暂时为空时，用 Gid 拼出公开文章页地址
+      const fallbackUrl = !shareUrl && /^\d{10,}$/.test(gid) && /已发布|推荐|展示/.test(statusDesc)
+        ? `https://www.toutiao.com/article/${gid}/`
+        : null
+      return { externalId: gid, title: text(r.Title), url: shareUrl ?? fallbackUrl, coverUrl: r.CoverImage ? web(obj(r.CoverImage).ImageURL) : null, publishedAt: date(r.ShowTime), contentType: text(r.TypeDesc) || '文章', platformStatus: statusDesc }
     }
     if (platform === 'csdn') return { externalId: id(r.externalId), title: text(r.title), url: web(r.url), coverUrl: null, publishedAt: date(r.publishedAt), contentType: '文章', platformStatus: text(r.platformStatus) || '已发布' }
     return { externalId: id(r.id) || id(r.article_id), title: text(r.title), url: web(r.url), coverUrl: null, publishedAt: date(r.publish_at || r.publish_time), contentType: text(r.type) || '文章', platformStatus: text(r.status) || '未知' }
@@ -73,10 +93,10 @@ export async function readPublishedPage(account: Account, cursor?: string): Prom
   if (legacy && (!/^\d{1,16}$/.test(page) || (account.platform !== 'toutiaohao' && (Number(page) < 1 || Number(page) > 1000)))) throw new Error('无效分页游标')
   const { BrowserWindow } = require('electron') as typeof import('electron')
   const win = new BrowserWindow({ show: false, width: 1440, height: 900, webPreferences: { partition: sessionManager.partitionOf(account.id), contextIsolation: true, nodeIntegration: false, sandbox: true } })
-  win.webContents.setUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36')
+  win.webContents.setUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36')
   const navigationTimer = setTimeout(() => { if (!win.isDestroyed()) win.destroy() }, 45000)
   try {
-    try { await win.loadURL(home) } catch (error) {
+    try { await safeLoadURL(win, home) } catch (error) {
       const detail = error instanceof Error ? error.message : typeof error === 'string' && error ? error : '未知页面错误'
       throw new Error(`内容页导航失败：${detail}`)
     }

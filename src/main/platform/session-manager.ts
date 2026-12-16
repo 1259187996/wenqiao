@@ -27,7 +27,7 @@ function electronOrThrow(): typeof import('electron') {
 }
 
 const CHROME_UA =
-  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36'
 
 /**
  * 让地址栏跟着「窗口变得可见」这件事走。
@@ -238,12 +238,40 @@ class SessionManager {
 
   /** 打开登录窗，用户扫码后关闭 */
   openLogin(account: Account, loginUrl: string): BrowserWindow {
+    const { app, BrowserWindow } = electronOrThrow()
+    const bringToFront = (w: BrowserWindow) => {
+      try {
+        if (w.isMinimized()) w.restore()
+        // Windows 前台锁会阻止后台 Electron 进程直接把新窗口置顶到浏览器上方；
+        // 短暂开启 alwaysOnTop 再释放，可稳定把扫码登录窗弹到主站浏览器前面。
+        if (process.platform === 'win32') {
+          w.setAlwaysOnTop(true, 'pop-up-menu')
+        }
+        w.show()
+        w.moveTop()
+        w.focus()
+        if (process.platform === 'darwin') {
+          app.focus({ steal: true })
+        }
+        if (process.platform === 'win32') {
+          const release = setTimeout(() => {
+            try {
+              if (!w.isDestroyed()) w.setAlwaysOnTop(false)
+            } catch {
+              /* ignore */
+            }
+          }, 800)
+          release.unref?.()
+        }
+      } catch {
+        /* ignore */
+      }
+    }
     const exist = this.loginWins.get(account.id)
     if (exist && !exist.isDestroyed()) {
-      exist.focus()
+      bringToFront(exist)
       return exist
     }
-    const { BrowserWindow } = electronOrThrow()
     const win = new BrowserWindow({
       show: true,
       width: 1100,
@@ -256,6 +284,8 @@ class SessionManager {
         nodeIntegration: false,
       },
     })
+    bringToFront(win)
+    if (typeof win.once === 'function') win.once('ready-to-show', () => bringToFront(win))
     win.webContents.setUserAgent(CHROME_UA)
     this.guardWechatProbes(account, win)
     installUrlBar(win)
@@ -288,11 +318,38 @@ class SessionManager {
    * ⚠️ 登录成功后立即刷盘很关键：Electron 默认延迟写入，进程被强杀
    *    （任务管理器结束 / 崩溃）时内存里的登录态会丢，表现为
    *    「明明扫码登录过，重启后又变未登录」。
+   *
+   * ⚠️ 网易号（*.163.com）默认下发大量无过期时间的 session-only cookie（session=true），
+   *    Chromium 的 flushStore 不会把 session cookie 落盘，导致客户端一重启登录态必掉。
+   *    这里把 163.com 的 session cookie 转为 14 天持久化 cookie 再刷盘，避免重启掉线。
    */
   async flushCookies(accountId: number): Promise<void> {
     try {
       const { session } = electronOrThrow()
-      await session.fromPartition(this.partitionOf(accountId)).cookies.flushStore()
+      const s = session.fromPartition(this.partitionOf(accountId))
+      const all = await s.cookies.get({})
+      const expireAt = Math.floor(Date.now() / 1000) + 14 * 86400
+      for (const c of all) {
+        if (!c.session || !c.domain || !/(^|\.)163\.com$/i.test(c.domain)) continue
+        const host = c.domain.replace(/^\./, '')
+        const url = `${c.secure ? 'https' : 'http'}://${host}${c.path || '/'}`
+        try {
+          await s.cookies.set({
+            url,
+            name: c.name,
+            value: c.value,
+            ...(c.hostOnly ? {} : { domain: c.domain }),
+            path: c.path || '/',
+            secure: Boolean(c.secure),
+            httpOnly: Boolean(c.httpOnly),
+            sameSite: c.sameSite,
+            expirationDate: expireAt,
+          })
+        } catch {
+          /* 单条 cookie 写失败不影响其余 */
+        }
+      }
+      await s.cookies.flushStore()
     } catch {
       /* 非 Electron 环境忽略 */
     }

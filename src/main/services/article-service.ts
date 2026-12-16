@@ -2,11 +2,30 @@ import { eq, and, desc } from 'drizzle-orm'
 import { getDb } from '../db'
 import { articles, type Article, type NewArticle } from '../db/schema'
 
+export function parseImagesJson(raw: string | null | undefined): string[] {
+  if (!raw) return []
+  try {
+    const parsed = JSON.parse(raw)
+    return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === 'string' && item.trim().length > 0) : []
+  } catch {
+    return []
+  }
+}
+
+export function serializeImagesJson(images: string[] | null | undefined): string | null {
+  if (!Array.isArray(images)) return null
+  const cleaned = images.map((item) => item.trim()).filter(Boolean)
+  return cleaned.length > 0 ? JSON.stringify(cleaned) : null
+}
+
 export const articleService = {
-  list(status?: string): Article[] {
+  list(status?: string, format?: string): Article[] {
     const db = getDb()
+    const conds = []
+    if (status) conds.push(eq(articles.status, status))
+    if (format) conds.push(eq(articles.format, format))
     const q = db.select().from(articles).orderBy(desc(articles.updatedAt))
-    return status ? q.where(eq(articles.status, status)).all() : q.all()
+    return conds.length > 0 ? q.where(and(...conds)).all() : q.all()
   },
 
   get(id: number): Article | undefined {
@@ -25,7 +44,11 @@ export const articleService = {
       content: data.content ?? '',
       summary: data.summary ?? null,
       coverPath: data.coverPath ?? null,
+      imagesJson: data.imagesJson ?? null,
       videoPath: data.videoPath ?? null,
+      format: data.format ?? null,
+      targetUrl: data.targetUrl ?? null,
+      targetQuery: data.targetQuery ?? null,
       form: data.form ?? null,
       tags: data.tags ?? null,
       status: data.status ?? 'draft',

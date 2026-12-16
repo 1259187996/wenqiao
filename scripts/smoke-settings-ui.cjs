@@ -16,7 +16,7 @@ async function main() {
   const component = read('src/renderer/src/pages/Settings.tsx')
   const api = read('src/renderer/src/lib/api.ts')
 
-  assert.match(app, /<Settings\s*\/>/)
+  assert.match(app, /<Settings\b/)
   assert.match(app, /settings/)
 
   // 本地服务状态来自 /api/hub/health，页面上不再有命令通道

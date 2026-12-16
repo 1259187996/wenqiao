@@ -3,7 +3,7 @@ const Module = require('node:module')
 const original = Module._load
 let window, call, failure, finalUrl, loadFailure = false, loadError
 const families = {
-  articles: { zhihu: 'https://www.zhihu.com/creator', cnblogs: 'https://i.cnblogs.com/posts', sohu: 'https://mp.sohu.com/home' },
+  articles: { zhihu: 'https://www.zhihu.com/creator', cnblogs: 'https://i.cnblogs.com/posts', sohu: 'https://mp.sohu.com/home', juejin: 'https://juejin.cn/creator/content/article/essays', netease: 'https://mp.163.com/#/content-manage' },
   social: { gongzhonghao: 'https://mp.weixin.qq.com/', xiaohongshu: 'https://creator.xiaohongshu.com/new/note-manager' },
   video: { douyin: 'https://creator.douyin.com/creator-micro/content/manage', weixin_channels: 'https://channels.weixin.qq.com/' },
 }

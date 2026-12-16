@@ -16,6 +16,7 @@ async function main() {
   assert.equal(api.ARTICLE_CONTENT_HOMES.cnblogs, 'https://i.cnblogs.com/posts')
   assert.equal(api.ARTICLE_CONTENT_HOMES.sohu, 'https://mp.sohu.com/home')
   assert.equal(api.ARTICLE_CONTENT_HOMES.zhihu, 'https://www.zhihu.com/creator')
+  assert.equal(api.ARTICLE_CONTENT_HOMES.juejin, 'https://juejin.cn/creator/content/article/essays')
   const posts = api.normalizeArticleContentPage('cnblogs', shape([row()]), 'posts:1')
   assert.equal(posts.items[0].externalId, '23442894')
   assert.equal(posts.items[0].publishedAt, Date.parse('2026-10-26T16:47:00+08:00'))
@@ -136,6 +137,44 @@ async function main() {
   })
   assert.equal(vm.runInContext(sohuCode, correctSohuContext).state, 'loading')
   assert.equal(sohuAssignments, 0, 'correct Sohu pathname plus newsType=1 must not trigger repeated navigation')
-  console.log('PASS article metadata fixtures: normalization, strict shapes, cursors, readiness, login, generated adjacent-pager, single-item range and Sohu route regressions')
+
+  // Juejin fixture normalization and reader contract
+  const juejinRow = { id: '7716443423301042211', title: 'Next.js官网适配AI搜索工程实战', url: 'https://juejin.cn/post/7716443423301042211', publishedAt: 1796625572000, type: '文章', status: '已发布' }
+  const juejinPage = api.normalizeArticleContentPage('juejin', shape([juejinRow], { hasMore: false, total: 1 }), '1')
+  assert.equal(juejinPage.items[0].externalId, '7716443423301042211')
+  assert.equal(juejinPage.items[0].url, 'https://juejin.cn/post/7716443423301042211')
+  assert.equal(juejinPage.items[0].platformStatus, '已发布')
+  assert.equal(juejinPage.nextCursor, null)
+  const juejinPending = api.normalizeArticleItem('juejin', { ...juejinRow, url: null, status: '审核中' })
+  assert.equal(juejinPending.url, null)
+  assert.equal(juejinPending.platformStatus, '审核中')
+  assert.throws(() => api.normalizeArticleItem('juejin', { ...juejinRow, url: 'https://juejin.cn/post/999999999999' }))
+  let juejinCode
+  const juejinRead = await api.readArticleContentPage('juejin', undefined, async code => {
+    juejinCode = code
+    new vm.Script(code)
+    return { state: 'ready', ...shape([juejinRow]) }
+  })
+  assert.ok(juejinCode.includes('api.juejin.cn/content_api/v1/article/query_list'))
+  assert.equal(juejinRead.items.length, 1)
+
+  // NetEase Hao fixture normalization and reader contract
+  const neteaseRow = { id: 'LDL1Q4DJ0556QW24', title: '从SEO到GEO：企业AI搜索流量变局', url: 'https://www.163.com/dy/article/LDL1Q4DJ0556QW24.html', publishedAt: '2026-12-08 16:48', type: '文章', status: '已发布' }
+  const neteasePage = api.normalizeArticleContentPage('netease', shape([neteaseRow], { hasMore: false, total: 1 }), '1')
+  assert.equal(neteasePage.items[0].externalId, 'LDL1Q4DJ0556QW24')
+  assert.equal(neteasePage.items[0].url, 'https://www.163.com/dy/article/LDL1Q4DJ0556QW24.html')
+  assert.equal(neteasePage.items[0].platformStatus, '已发布')
+  assert.equal(neteasePage.nextCursor, null)
+  assert.throws(() => api.normalizeArticleItem('netease', { ...neteaseRow, url: 'https://www.163.com/dy/article/WRONGID12345.html' }))
+  let neteaseCode
+  const neteaseRead = await api.readArticleContentPage('netease', undefined, async code => {
+    neteaseCode = code
+    new vm.Script(code)
+    return { state: 'ready', ...shape([neteaseRow]) }
+  })
+  assert.ok(neteaseCode.includes('163.com/dy/article/'))
+  assert.equal(neteaseRead.items.length, 1)
+
+  console.log('PASS article metadata fixtures: normalization, strict shapes, cursors, readiness, login, generated adjacent-pager, single-item range, Sohu, Juejin and NetEase regressions')
 }
 main().catch(error => { console.error(error); process.exitCode = 1 })

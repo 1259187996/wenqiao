@@ -11,7 +11,9 @@ import { distributions, type Account, type Article, type Distribution } from '..
 import { SPECS } from '../platform/specs'
 import { isArticleUrl } from '../platform/article-url'
 import { toRemotePlatform } from '../platform/remote-keys'
-import type { PlatformKey } from '../platform/types'
+import type { ContentCarrier, PlatformKey } from '../platform/types'
+import { parseImagesJson } from '../services/article-service'
+import { resolveCarrier } from '../services/dispatch-validation'
 import { classifyDispatchFailure, type HubErrorCode } from './errors'
 
 export type HubLoginState = 'ready' | 'login_expired' | 'offline' | 'unknown'
@@ -71,6 +73,7 @@ export interface HubAccount {
     titleMaxLength?: number
     contentMinLength?: number
     requiresVideo: boolean
+    supportedFormats: ContentCarrier[]
   }
 }
 
@@ -99,6 +102,7 @@ export function toHubAccount(account: Account): HubAccount {
       titleMaxLength: spec?.rules.titleMax,
       contentMinLength: spec?.rules.contentMin,
       requiresVideo: Boolean(spec?.rules.requiresVideo),
+      supportedFormats: spec?.supportedFormats ?? ['article'],
     },
   }
 }
@@ -109,9 +113,14 @@ export interface HubArticle {
   content: string
   summary: string | null
   tags: string[]
+  format: ContentCarrier
   hasCover: boolean
+  /** 图集图片数量（`image_text` 用） */
+  imageCount: number
   /** 有没有视频。同 hasCover：只报存在性，不暴露本机绝对路径。 */
   hasVideo: boolean
+  targetUrl: string | null
+  targetQuery: string | null
   status: string
   createdAt: number
   updatedAt: number
@@ -130,8 +139,12 @@ export function toHubArticle(article: Article): HubArticle {
     content: article.content,
     summary: article.summary,
     tags: splitTags(article.tags),
+    format: resolveCarrier(article),
     hasCover: Boolean(article.coverPath),
+    imageCount: parseImagesJson(article.imagesJson).length,
     hasVideo: Boolean(article.videoPath),
+    targetUrl: article.targetUrl ?? null,
+    targetQuery: article.targetQuery ?? null,
     status: article.status,
     createdAt: article.createdAt,
     updatedAt: article.updatedAt,
@@ -280,6 +293,8 @@ export function toHubPlatform(key: PlatformKey) {
     /** 网页那一侧叫这个名字；认不出说明网页不支持它，不该出现在网页的选择里。 */
     remotePlatformId: toRemotePlatform(key),
     editorUrl: spec.editorUrl,
+    supportedFormats: spec.supportedFormats,
+    defaultFormat: spec.defaultFormat,
     rules: spec.rules,
   }
 }

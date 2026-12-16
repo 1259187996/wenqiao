@@ -21,17 +21,17 @@ const { topicKeywords } = mod.exports
 const eq = (actual, expected, label) => assert.equal(JSON.stringify(actual), JSON.stringify(expected), label)
 
 // 1) 这次出事的真实标题：去掉「是什么」的问句头排第一，产品名随后
-eq(topicKeywords({ title: '示例品牌Acme是什么：一份可核验的身份说明' }), ['示例品牌Acme', 'Acme', '示例品牌Acme是什么'])
+eq(topicKeywords({ title: '示例账号是什么：一份可核验的身份说明' }), ['示例账号', 'GEO', '示例账号是什么'])
 
 // 2) 任务自带标签永远优先（那是人选的，不能被动）
-eq(topicKeywords({ title: '示例品牌Acme是什么：一份可核验的身份说明', tags: ['生成式引擎优化'] }), [
+eq(topicKeywords({ title: '示例账号是什么：一份可核验的身份说明', tags: ['生成式引擎优化'] }), [
   '生成式引擎优化',
-  '示例品牌Acme',
-  'Acme',
+  '示例账号',
+  'GEO',
 ])
 
 // 3) tags 是逗号串时也要拆开
-eq(topicKeywords({ title: '在AI办公智能体里怎么做选型', tags: 'AI, 办公' }), ['AI', '办公', '在AI办公智能体里怎么做选型'])
+eq(topicKeywords({ title: '在AI办公智能体里怎么做GEO', tags: 'AI, 办公' }), ['AI', '办公', '在AI办公智能体里怎么做GEO'])
 
 // 4) 普通陈述句：整句就是唯一候选
 eq(topicKeywords({ title: '五个步骤搭好品牌知识库' }), ['五个步骤搭好品牌知识库'])
@@ -42,7 +42,7 @@ eq(topicKeywords({ title: '', tags: [] }), [])
 eq(topicKeywords({ title: '   ' }), [])
 
 // 6) 去重 + 最多三个候选（每个候选都要真去平台搜一次，太多会拖长发布）
-eq(topicKeywords({ title: 'Acme：Acme 是什么' }), ['Acme'])
+eq(topicKeywords({ title: 'GEO：GEO 是什么' }), ['GEO'])
 assert.equal(topicKeywords({ title: 'A1 B2 C3 D4 E5' }).length, 3)
 
 // 7) 过长的句子当不了话题名

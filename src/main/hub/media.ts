@@ -7,6 +7,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { pathToFileURL } from 'node:url'
 
 /** 正文里第一张图（Markdown 图片语法或裸 URL），用作封面兜底候选 */
 export function firstImageInMarkdown(markdown: string): string | null {
@@ -45,6 +46,51 @@ export async function downloadToTemp(url: string, prefix: string): Promise<strin
   } catch {
     return null
   }
+}
+
+/** 批量下载图集图片到本地临时文件（保持原始顺序，最多 18 张）。 */
+export async function downloadImagesToTemp(urls: string[] | null | undefined, max = 18): Promise<string[]> {
+  if (!Array.isArray(urls) || urls.length === 0) return []
+  const cleaned = urls.map((u) => (typeof u === 'string' ? u.trim() : '')).filter(Boolean).slice(0, max)
+  const out: string[] = []
+  for (let i = 0; i < cleaned.length; i += 1) {
+    const file = await downloadToTemp(cleaned[i], `gallery-${i + 1}`)
+    if (file) out.push(file)
+  }
+  return out
+}
+
+/**
+ * 将正文里引用的远端/私有桶内嵌图片提前下载到本地临时目录，并改写为稳定的 `file://` 引用。
+ *
+ * 这样在重试、定时任务或跨平台分发时，不会因为对象存储签名过期而裂图，
+ * 且本地图文混排执行器与用户本机插入图片走同一条读取通道。
+ */
+export async function localizeInlineImages(
+  content: string,
+  inlineImages?: Array<{ ref: string; url: string; alt?: string }> | null,
+): Promise<{ content: string; downloaded: number; failed: number }> {
+  if (!content || !Array.isArray(inlineImages) || inlineImages.length === 0) {
+    return { content, downloaded: 0, failed: 0 }
+  }
+  let next = content
+  let downloaded = 0
+  let failed = 0
+  for (let i = 0; i < inlineImages.length; i += 1) {
+    const item = inlineImages[i]
+    if (!item || typeof item.ref !== 'string' || typeof item.url !== 'string') continue
+    const file = await downloadToTemp(item.url, `inline-${i + 1}`)
+    if (!file) {
+      failed += 1
+      continue
+    }
+    downloaded += 1
+    const fileHref = pathToFileURL(file).href
+    // 精确替换 Markdown 图片语法中的目标链接，避免误伤正文中碰巧出现的相同子串
+    next = next.split(`](${item.ref})`).join(`](${fileHref})`)
+    next = next.split(`](${item.ref} `).join(`](${fileHref} `)
+  }
+  return { content: next, downloaded, failed }
 }
 
 /**

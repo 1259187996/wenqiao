@@ -22,6 +22,8 @@ export const articles = sqliteTable(
     summary: text('summary'),
     /** 封面图本地绝对路径，可为空 */
     coverPath: text('cover_path'),
+    /** 图集图文（`image_text`）的有序本地图片路径列表（JSON 字符串数组）。 */
+    imagesJson: text('images_json'),
     /**
      * 视频本地绝对路径，可为空。
      *
@@ -30,10 +32,16 @@ export const articles = sqliteTable(
      */
     videoPath: text('video_path'),
     /**
-     * 发布形态：image / video / article。
-     *
-     * 空值按老规矩推导（有视频走视频，否则图文）。要发平台的长文体必须显式写
-     * `article`——抖音的「发布图文」和「发布文章」是同页两个 tab，猜不出来。
+     * 统一内容载体：article（图文长文）/ image_text（图集图文）/ video（短视频）/ answer（问答回答）。
+     * 老库为 NULL 时由 `resolveCarrier()` 兼容旧版 `form` 与媒体字段推导。
+     */
+    format: text('format'),
+    /** 问答载体目标问题 URL（如知乎问题链接）；留空时由执行器自动搜索匹配问题。 */
+    targetUrl: text('target_url'),
+    /** 问答载体自动搜索问题的关键词；留空时回退到标题。 */
+    targetQuery: text('target_query'),
+    /**
+     * 发布形态：image / video / article（兼容旧版字段，新代码统一读写 `format`）。
      */
     form: text('form'),
     /** 逗号分隔标签 */

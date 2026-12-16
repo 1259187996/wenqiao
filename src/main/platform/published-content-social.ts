@@ -14,7 +14,13 @@ function identity(value: unknown): string { return typeof value === 'string' ? v
 function integer(value: unknown): number { if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) throw new Error('平台列表总数结构已变化'); return value }
 function seconds(value: unknown): number | null { return typeof value === 'number' && Number.isFinite(value) && value > 0 && value < 1e11 ? value * 1000 : null }
 function url(value: unknown): string | null {
-  try { const u = new URL(text(value)); return u.protocol === 'https:' && !u.username && !u.password && !u.port ? u.href : null } catch { return null }
+  try {
+    const u = new URL(text(value))
+    // 微信公众号后台经常返回 http://mp.weixin.qq.com/s?...，统一升为 https 避免丢链和匹配失败。
+    if (!['https:', 'http:'].includes(u.protocol) || u.username || u.password || u.port) return null
+    u.protocol = 'https:'
+    return u.href
+  } catch { return null }
 }
 function boundary(value: string): string {
   let id: string
@@ -110,9 +116,10 @@ const wechatSnapshot = `(async()=>{
   if(location.pathname!=='/cgi-bin/appmsgpublish')return null;
   const bootstrap=window.wx?.cgiData;if(!bootstrap||bootstrap.begin!==BEGIN||!Array.isArray(bootstrap.publish_list))return null;
   const p=bootstrap;
-  const visible=[...document.querySelectorAll('a.weui-desktop-mass-appmsg__title')].map(a=>{const item=a.closest('.weui-desktop-mass-media');const group=a.closest('.publish_hover_content');const lines=(item?.innerText||'').split('\\n').map(x=>x.trim());const statuses=lines.filter(x=>/^(仅自己可见|仅我可见|已删除|已屏蔽|审核中|审核不通过|未通过)$/.test(x));const groupStatus=(group?.innerText||'').split('\\n').map(x=>x.trim()).find(x=>/^(已发表|发表中|发表失败|定时发表)$/.test(x));return {url:a.href,title:a.querySelector('span')?.textContent?.trim(),status:[groupStatus,...statuses].filter(Boolean).join(' · '),contentType:item?.classList.contains('weui-desktop-mass-appmsg')?'图文':'公众号内容'}});
+  const normUrl=u=>typeof u==='string'?u.trim().replace(/^http:/i,'https:'):'';
+  const visible=[...document.querySelectorAll('a.weui-desktop-mass-appmsg__title')].map(a=>{const item=a.closest('.weui-desktop-mass-media');const group=a.closest('.publish_hover_content');const lines=(item?.innerText||'').split('\\n').map(x=>x.trim());const statuses=lines.filter(x=>/^(仅自己可见|仅我可见|已删除|已屏蔽|审核中|审核不通过|未通过|审核通过|原创|发表成功|群发成功|群发中|已群发)$/.test(x));const groupStatus=(group?.innerText||'').split('\\n').map(x=>x.trim()).find(x=>/^(已发表|发表中|发表失败|定时发表|发表成功|群发成功|群发中|已群发|审核中|待发表)$/.test(x));const merged=[groupStatus,...statuses].filter(Boolean).join(' · ');const fallbackStatus=merged||(a.href&&/mp\\.weixin\\.qq\\.com\\/s[/?]/.test(a.href)?'已发表':'状态同步中');return {url:normUrl(a.href),title:a.querySelector('span')?.textContent?.trim(),status:fallbackStatus,contentType:item?.classList.contains('weui-desktop-mass-appmsg')?'图文':'公众号内容'}});
   if(p.publish_list.length&&visible.length===0)return null;
-  return {base_resp:{ret:0},publish_page:JSON.stringify({total_count:p.total_count,publish_list:p.publish_list.map(i=>({publish_info:JSON.stringify({sent_info:i.sent_info?{time:i.sent_info.time}:undefined,appmsgex:(i.appmsg_info?.length?i.appmsg_info:i.appmsgex)?.map(a=>({aid:a.aid,appmsgid:a.appmsgid,itemidx:a.itemidx,title:visible.find(v=>v.url===(a.content_url||a.link))?.title||a.title,link:a.content_url||a.link}))})}))}),visible};
+  return {base_resp:{ret:0},publish_page:JSON.stringify({total_count:p.total_count,publish_list:p.publish_list.map(i=>({publish_info:JSON.stringify({sent_info:i.sent_info?{time:i.sent_info.time}:undefined,appmsgex:(i.appmsg_info?.length?i.appmsg_info:i.appmsgex)?.map(a=>({aid:a.aid,appmsgid:a.appmsgid,itemidx:a.itemidx,title:visible.find(v=>v.url&&v.url===normUrl(a.content_url||a.link))?.title||a.title,link:normUrl(a.content_url||a.link)||undefined}))})}))}),visible};
 })()`
 const xhsSnapshot = `(()=>{
   if(location.origin!=='https://creator.xiaohongshu.com'||/\\/login/.test(location.pathname)||/扫码登录|手机号登录/.test(document.body.innerText))throw Error('小红书登录已失效');

@@ -16,6 +16,7 @@
     "smoke:auth": "node scripts/smoke-login.cjs && node scripts/smoke-login-sohu.cjs",
     "smoke:account": "npm run build:main && node scripts/smoke-account-profile.cjs",
     "smoke:video": "npm run build:main && node scripts/smoke-video.cjs",
+    "smoke:carriers": "npm run build:main && node scripts/smoke-carriers.cjs",
     "smoke:settings": "node scripts/smoke-settings-ui.cjs",
     "smoke:hub": "npm run build:main && node scripts/smoke-hub.cjs",
     "smoke:content": "npm run build:main && node scripts/smoke-published-reader.cjs && node scripts/smoke-published-routing.cjs && node scripts/smoke-published-content.cjs && node scripts/smoke-published-cache.cjs && node scripts/smoke-published-access.cjs && node scripts/smoke-published-policy.cjs && node scripts/smoke-published-social.cjs && node scripts/smoke-published-articles.cjs && node scripts/smoke-published-video.cjs",
@@ -30,7 +31,10 @@
     "smoke": "node scripts/smoke-cover.cjs && node scripts/smoke-api.cjs && node scripts/smoke-mcp.cjs && node scripts/smoke-frames.cjs && node scripts/smoke-csdn-editor.cjs && node scripts/smoke-publish.cjs && node scripts/smoke-login.cjs",
     "pack:win": "npm run build && electron-builder --win --x64",
     "pack:mac": "npm run build && electron-builder --mac",
-    "pack:dir": "npm run build && electron-builder --dir"
+    "pack:dir": "npm run build && electron-builder --dir",
+    "smoke:juejin": "npm run build:main && node scripts/smoke-juejin.cjs",
+    "smoke:netease": "npm run build:main && node scripts/smoke-netease.cjs",
+    "smoke:review": "npm run build:main && node scripts/smoke-review-check.cjs"
   },
   "keywords": [
     "electron",
@@ -44,10 +48,12 @@
   "license": "MIT",
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
+    "@tabler/icons-react": "^3.55.0",
     "better-sqlite3": "^13.0.3",
     "dayjs": "^1.11.23",
     "drizzle-orm": "^0.45.4",
     "fastify": "^5.12.7",
+    "tdesign-react": "^1.19.0",
     "turndown": "^7.2.4",
     "zod": "^4.6.7"
   },

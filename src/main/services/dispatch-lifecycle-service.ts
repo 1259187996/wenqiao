@@ -1,23 +1,41 @@
 import { randomUUID } from 'node:crypto'
 import type { BrowserWindow } from 'electron'
-import { eq, and, or, lte, isNull, desc, ne } from 'drizzle-orm'
+import { eq, and, or, lte, gte, isNull, desc, ne } from 'drizzle-orm'
 import { z } from 'zod'
 import { getDb, getSqlite } from '../db'
 import { distributions, type Distribution } from '../db/schema'
 import { SPECS } from '../platform/specs'
 import { sessionManager } from '../platform/session-manager'
 import { DispatchRuntime } from '../platform/dispatch-runtime'
+import { safeLoadURL } from '../platform/safe-load'
 import { checkLogin, resolveEditorUrl, publish, fillEditor, probePublish } from '../platform/executor'
-import type { PlatformKey } from '../platform/types'
-import { isArticleUrl } from '../platform/article-url'
+import type { PlatformKey, PlatformSpec } from '../platform/types'
+import { canonicalArticleUrl, isArticleUrl } from '../platform/article-url'
+import { checkAccountReviewItems } from '../platform/review-check'
+import { captureWechatQrSnapshot, triggerWechatPublishAndCaptureQr } from '../platform/wechat-editor'
 import { publicContentUrl } from '../../shared/published-content-policy'
 import { adapt, validateFor, warnFor } from './dispatch-validation'
 import { accountService } from './account-service'
 import { articleService } from './article-service'
-import { publishedContentService } from './published-content-service'
+import { publishedContentService, titlesMatchForPlatform } from './published-content-service'
 import { logger } from '../utils/logger'
 import { emit } from '../hub/events'
 import { toHubDistribution } from '../hub/serialize'
+
+function notifyDesktop(title: string, body: string): void {
+  try {
+    if (!process.versions.electron) return
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const { Notification } = require('electron') as {
+      Notification?: { isSupported?: () => boolean; new (opts: { title: string; body: string }): { show: () => void } }
+    }
+    if (Notification?.isSupported?.()) {
+      new Notification({ title, body }).show()
+    }
+  } catch {
+    /* ignore */
+  }
+}
 
 export class DispatchError extends Error {
   constructor(message: string, readonly statusCode = 409) { super(message); this.name = 'DispatchError' }
@@ -53,8 +71,10 @@ function progressLabel(value: string): string | null {
   if (value === 'filling' || value === '等待编辑器加载') return '等待编辑器加载'
   if (value === '填写标题' || value.startsWith('标题回填=')) return '填写标题'
   if (value === '填写正文' || value.startsWith('正文回填长度=')) return '填写正文'
-  if (/^(上传封面|已点击封面入口|封面已就位|已确认封面设置)/.test(value)) return '设置封面'
+  if (/^(上传封面|已点击封面入口|封面已就位|已确认封面设置|上传图集|图集)/.test(value)) return '设置图片/封面'
   if (/^(上传视频|视频已传输|视频已提交)/.test(value)) return '上传视频'
+  if (/^(正在知乎搜索问题|知乎搜题完成|打开知乎问题页|已点击「写回答」|准备填写知乎回答)/.test(value)) return '搜题并填写回答'
+  if (/^(检测到正文含|正在插入第|图文混排灌入完成)/.test(value)) return '图文混排插图'
   if (/^(标签已填写|内容已填充|内容已补回)/.test(value)) return '完成内容填写'
   if (value === '点击发布' || value === 'confirming' || value === '已点击确认发布') return '提交发布'
   if (value === 'results' || value === '等待发布结果') return '等待平台结果'
@@ -64,8 +84,133 @@ function progressLabel(value: string): string | null {
 class DispatchService {
   private active?: Attempt
   private timer?: NodeJS.Timeout
+  private backfillTimer?: NodeJS.Timeout
+  private backfillStartupTimer?: NodeJS.Timeout
   private scanning = false
+  private backfilling = false
   private handoffs = new Map<string, BrowserWindow>()
+  private handoffWatchers = new Map<string, () => void>()
+  private manualQrById = new Map<number, { dataUrl: string; hint: string | null; updatedAt: number }>()
+  private qrListeners = new Set<(id: number, qr: { dataUrl: string | null; hint: string | null }) => void>()
+
+  getManualQr(id: number): { dataUrl: string; hint: string | null; updatedAt: number } | null {
+    return this.manualQrById.get(id) ?? null
+  }
+
+  onManualQrChange(listener: (id: number, qr: { dataUrl: string | null; hint: string | null }) => void): () => void {
+    this.qrListeners.add(listener)
+    return () => {
+      this.qrListeners.delete(listener)
+    }
+  }
+
+  private setManualQr(id: number, qr: { dataUrl: string; hint: string | null } | null): void {
+    const prev = this.manualQrById.get(id)
+    if (!qr) {
+      if (!prev) return
+      this.manualQrById.delete(id)
+      for (const fn of this.qrListeners) {
+        try { fn(id, { dataUrl: null, hint: null }) } catch { /* ignore */ }
+      }
+      return
+    }
+    if (prev && prev.dataUrl === qr.dataUrl && prev.hint === qr.hint) return
+    this.manualQrById.set(id, { dataUrl: qr.dataUrl, hint: qr.hint, updatedAt: Date.now() })
+    for (const fn of this.qrListeners) {
+      try { fn(id, { dataUrl: qr.dataUrl, hint: qr.hint }) } catch { /* ignore */ }
+    }
+  }
+
+  /**
+   * 尝试通过当前活窗口 URL 或该账号自己的独立 Electron session 自动核实文章是否已发布。
+   * 绝不打开用户自己的默认浏览器，也无需手动切换账号。
+   */
+  private async tryAutoVerifyPublished(d: Distribution, liveWin?: BrowserWindow | null): Promise<string | null> {
+    if (liveWin && !liveWin.isDestroyed()) {
+      try {
+        const liveUrl = liveWin.webContents.getURL()
+        const canonical = canonicalArticleUrl(d.platform, liveUrl) ?? liveUrl
+        if (canonical && isArticleUrl(d.platform, canonical)) {
+          return canonical
+        }
+      } catch {
+        /* ignore */
+      }
+    }
+    const article = articleService.get(d.articleId)
+    if (!article?.title) return null
+    await new Promise((r) => setTimeout(r, 2000))
+    const found = await publishedContentService
+      .findUrlByTitle(d.accountId, article.title, { afterMs: (d.startedAt ?? d.createdAt) - 10 * 60_000 })
+      .catch(() => null)
+    if (found && isArticleUrl(d.platform, found)) return found
+    return found ?? null
+  }
+
+  /**
+   * 对处于「待核对（needs_review）」或待确认状态的任务执行一键自动核实：
+   * 使用该账号自己的独立会话静默查平台已发布列表；若查到则自动标为 success 并回填链接。
+   */
+  async verifyNeedsReview(id: number): Promise<{
+    outcome: 'published' | 'not_found'
+    url: string | null
+    message: string
+    distribution: Distribution
+  }> {
+    idSchema.parse(id)
+    const d = this.required(id)
+    const liveWin = d.attemptId ? this.handoffs.get(d.attemptId) : undefined
+    const foundUrl = await this.tryAutoVerifyPublished(d, liveWin)
+    if (foundUrl) {
+      const now = Date.now()
+      const updated = getSqlite().transaction(() => {
+        const row = getDb()
+          .update(distributions)
+          .set({
+            status: 'success',
+            resultSource: 'automatic',
+            confirmedAt: now,
+            publishedAt: now,
+            finishedAt: now,
+            url: foundUrl,
+            error: null,
+            errorCode: null,
+            phase: '自动核实已发布',
+            ownerPid: null,
+          })
+          .where(eq(distributions.id, id))
+          .returning()
+          .get()
+        if (row) articleService.markPublished(d.articleId)
+        return row
+      })()
+      if (d.attemptId) this.closeHandoff(d.attemptId)
+      this.setManualQr(id, null)
+      this.push(id)
+      return {
+        outcome: 'published',
+        url: foundUrl,
+        message: '自动核实成功：已在平台已发布列表查到该文章并自动回填公开链接。',
+        distribution: updated ?? this.required(id),
+      }
+    }
+
+    const updated = getDb()
+      .update(distributions)
+      .set({
+        phase: '自动核实未查到发布记录',
+      })
+      .where(eq(distributions.id, id))
+      .returning()
+      .get()
+    this.push(id)
+    return {
+      outcome: 'not_found',
+      url: null,
+      message: '已自动核实该账号的平台发文列表，暂未查到这篇文章（可能未发出去或仍在平台审核中），可稍后再核实或安全重试。',
+      distribution: updated ?? this.required(id),
+    }
+  }
 
   isBusy(): boolean { return !!this.active }
   get(id: number): Distribution | undefined {
@@ -310,48 +455,406 @@ class DispatchService {
     }
     throw new DispatchError('人工窗口由其他客户端持有，请在原客户端确认或关闭')
   }
+  /** 云端审核巡检得出结论后，同步更新对应的本地分发记录并推事件。 */
+  resolveReviewByRemoteTask(
+    remoteTaskId: string,
+    verdict: { kind: 'approved'; url: string; publishedAt?: number | null } | { kind: 'rejected'; reason: string },
+  ): void {
+    const row = getDb().select().from(distributions).where(eq(distributions.remoteTaskId, remoteTaskId)).orderBy(desc(distributions.id)).get()
+    if (!row) return
+    if (verdict.kind === 'approved') {
+      const done = getSqlite().transaction(() => {
+        const updated = getDb()
+          .update(distributions)
+          .set({
+            status: 'success',
+            url: verdict.url,
+            publishedAt: verdict.publishedAt ?? Date.now(),
+            phase: '审核通过，已获取公开链接',
+            error: null,
+            errorCode: null,
+          })
+          .where(eq(distributions.id, row.id))
+          .returning()
+          .get()
+        if (updated) articleService.markPublished(row.articleId)
+        return updated
+      })()
+      if (done) this.push(row.id)
+      return
+    }
+    const failed = getDb()
+      .update(distributions)
+      .set({
+        status: 'failed',
+        url: null,
+        error: verdict.reason,
+        errorCode: 'review_rejected',
+        phase: '平台审核未通过',
+        finishedAt: Date.now(),
+      })
+      .where(eq(distributions.id, row.id))
+      .returning()
+      .get()
+    if (failed) this.push(row.id)
+  }
+
   /**
-   * 审核期的平台，链接要等一会儿才存在，所以过一会儿再来认领一次。
+   * 审核期的平台，链接要等审核通过才存在；如果审核被平台驳回，需要立即改为失败并提醒用户。
    *
-   * 头条号、抖音、百家号发完之后不立刻给出公开地址：百家号要等审核通过才有 `/s?id=`，
-   * 头条和抖音也一样。以前只在发布成功那一瞬间认领一次，认不到就永久留空——网页上
-   * 永远显示「链接待平台生成」，客户只能自己打开浏览器登录、复制地址、回来手填。
-   *
-   * 这里按 5 分钟 / 30 分钟 / 2 小时 / 1 天 递降重试，拿到就写回并推事件给网页；
-   * 4 次都没拿到（极少数要更久）就停手，不再无限占着定时器。
+   * 短期快速巡检（45 秒 / 2 分钟 / 5 分钟 / 15 分钟 / 45 分钟），同时配合持久化巡检
+   * `backfillMissingUrls()`，即使客户端中途重启，72 小时内处于审核中或缺链接的任务都会持续追踪。
    */
-  private scheduleLinkRetry(id: number, accountId: number, title: string, attempt = 0): void {
-    const DELAYS = [5 * 60_000, 30 * 60_000, 2 * 60 * 60_000, 24 * 60 * 60_000]
+  private scheduleLinkRetry(id: number, accountId: number, title: string, afterMs?: number, attempt = 0): void {
+    const DELAYS = [45_000, 2 * 60_000, 5 * 60_000, 15 * 60_000, 45 * 60_000]
     if (attempt >= DELAYS.length) return
     const timer = setTimeout(() => {
       void (async () => {
         try {
           const row = this.get(id)
-          // 期间可能被人工回填了链接、或被重试覆盖成新的一轮，那就不用再找了。
-          if (!row || row.status !== 'success' || row.url) return
-          const found = await publishedContentService.findUrlByTitle(accountId, title).catch(() => null)
-          if (!found) {
-            this.scheduleLinkRetry(id, accountId, title, attempt + 1)
+          // 期间可能已被人工处理、已审核通过拿到链接、已标记驳回失败，或被重试覆盖
+          if (!row || !['pending_review', 'success'].includes(row.status) || row.url) return
+          if (this.active) {
+            this.scheduleLinkRetry(id, accountId, title, afterMs, attempt + 1)
             return
           }
-          const updated = getDb().update(distributions)
-            .set({ url: found, phase: '已补回文章链接' })
-            .where(and(eq(distributions.id, id), eq(distributions.status, 'success'), isNull(distributions.url)))
-            .returning().get()
+          const account = accountService.get(accountId)
+          if (!account || account.status === 'offline' || account.status === 'expired') {
+            this.scheduleLinkRetry(id, accountId, title, afterMs, attempt + 1)
+            return
+          }
+          const verdicts = await checkAccountReviewItems(account, [{ key: String(id), title }]).catch(() => [])
+          const v = verdicts[0]
+          if (!v || v.verdict === 'pending') {
+            this.scheduleLinkRetry(id, accountId, title, afterMs, attempt + 1)
+            return
+          }
+          if (v.verdict === 'rejected') {
+            const updated = getDb()
+              .update(distributions)
+              .set({
+                status: 'failed',
+                url: null,
+                error: v.reason,
+                errorCode: 'review_rejected',
+                phase: '平台审核未通过',
+                finishedAt: Date.now(),
+              })
+              .where(and(eq(distributions.id, id), or(eq(distributions.status, 'pending_review'), and(eq(distributions.status, 'success'), isNull(distributions.url)))))
+              .returning()
+              .get()
+            if (updated) {
+              logger.warn('dispatch', `#${id} 平台审核未通过：${v.reason}`)
+              notifyDesktop('文章审核未通过', `《${title}》${v.reason}`)
+              this.push(id)
+            }
+            return
+          }
+          const updated = getSqlite().transaction(() => {
+            const done = getDb()
+              .update(distributions)
+              .set({
+                status: 'success',
+                url: v.url,
+                publishedAt: v.publishedAt ?? Date.now(),
+                phase: '审核通过，已获取公开链接',
+                error: null,
+                errorCode: null,
+              })
+              .where(and(eq(distributions.id, id), or(eq(distributions.status, 'pending_review'), and(eq(distributions.status, 'success'), isNull(distributions.url)))))
+              .returning()
+              .get()
+            if (done) articleService.markPublished(row.articleId)
+            return done
+          })()
           if (updated) {
-            logger.info('dispatch', `#${id} 审核通过，补回文章链接 ${found}`)
+            logger.info('dispatch', `#${id} 审核通过，获取公开文章链接 ${v.url}`)
             this.push(id)
           }
         } catch (e) {
-          logger.warn('dispatch', `#${id} 补链接失败`, e instanceof Error ? e.message : String(e))
-          this.scheduleLinkRetry(id, accountId, title, attempt + 1)
+          logger.warn('dispatch', `#${id} 审核状态巡检失败`, e instanceof Error ? e.message : String(e))
+          this.scheduleLinkRetry(id, accountId, title, afterMs, attempt + 1)
         }
       })()
     }, DELAYS[attempt])
     // 定时器不该把客户端留在后台不退：进程要退出时就别拦着。
     timer.unref?.()
   }
+
+  /**
+   * 持久化审核与补链巡检：扫描数据库里近期「平台审核中」或已提交但仍缺链接的任务，
+   * 按账号批量校验审核状态——审核通过后回填真实公开链接，审核未通过则转失败并弹窗提醒。
+   */
+  async backfillMissingUrls(maxAgeMs = 72 * 60 * 60_000): Promise<number> {
+    if (this.backfilling || this.active) return 0
+    this.backfilling = true
+    let resolved = 0
+    try {
+      const cutoff = Date.now() - maxAgeMs
+      const pendingRows = getDb()
+        .select()
+        .from(distributions)
+        .where(and(
+          or(
+            eq(distributions.status, 'pending_review'),
+            and(eq(distributions.status, 'success'), isNull(distributions.url)),
+          ),
+          or(gte(distributions.publishedAt, cutoff), gte(distributions.finishedAt, cutoff), gte(distributions.createdAt, cutoff)),
+        ))
+        .orderBy(desc(distributions.createdAt))
+        .all()
+      if (!pendingRows.length) return 0
+
+      const byAccount = new Map<number, Distribution[]>()
+      for (const row of pendingRows) {
+        const group = byAccount.get(row.accountId) ?? []
+        group.push(row)
+        byAccount.set(row.accountId, group)
+      }
+
+      for (const [accountId, rows] of byAccount) {
+        if (this.active) break
+        const account = accountService.get(accountId)
+        if (!account || account.status === 'offline' || account.status === 'expired') continue
+
+        const targets: Array<{ row: Distribution; title: string }> = []
+        for (const row of rows) {
+          const article = articleService.get(row.articleId)
+          if (article) targets.push({ row, title: article.title })
+        }
+        if (!targets.length) continue
+
+        let verdicts
+        try {
+          verdicts = await checkAccountReviewItems(
+            account,
+            targets.map((t) => ({ key: String(t.row.id), title: t.title })),
+          )
+        } catch (e) {
+          logger.warn('dispatch', `审核巡检同步失败 account=${accountId} (${account.platform})：${e instanceof Error ? e.message : String(e)}`)
+          continue
+        }
+
+        const verdictById = new Map(verdicts.map((v) => [v.key, v]))
+        for (const { row, title } of targets) {
+          const v = verdictById.get(String(row.id))
+          if (!v || v.verdict === 'pending') continue
+          if (v.verdict === 'rejected') {
+            const updated = getDb()
+              .update(distributions)
+              .set({
+                status: 'failed',
+                url: null,
+                error: v.reason,
+                errorCode: 'review_rejected',
+                phase: '平台审核未通过',
+                finishedAt: Date.now(),
+              })
+              .where(and(eq(distributions.id, row.id), or(eq(distributions.status, 'pending_review'), and(eq(distributions.status, 'success'), isNull(distributions.url)))))
+              .returning()
+              .get()
+            if (updated) {
+              resolved += 1
+              logger.warn('dispatch', `#${row.id} 巡检确认平台审核未通过：${v.reason}`)
+              notifyDesktop('文章审核未通过', `《${title}》${v.reason}`)
+              this.push(row.id)
+            }
+            continue
+          }
+          const updated = getSqlite().transaction(() => {
+            const done = getDb()
+              .update(distributions)
+              .set({
+                status: 'success',
+                url: v.url,
+                publishedAt: v.publishedAt ?? Date.now(),
+                phase: '审核通过，已获取公开链接',
+                error: null,
+                errorCode: null,
+              })
+              .where(and(eq(distributions.id, row.id), or(eq(distributions.status, 'pending_review'), and(eq(distributions.status, 'success'), isNull(distributions.url)))))
+              .returning()
+              .get()
+            if (done) articleService.markPublished(row.articleId)
+            return done
+          })()
+          if (updated) {
+            resolved += 1
+            logger.info('dispatch', `#${row.id} 巡检确认审核通过，补回文章链接 ${v.url}`)
+            this.push(row.id)
+          }
+        }
+      }
+      return resolved
+    } finally {
+      this.backfilling = false
+    }
+  }
+
+  private stopHandoffWatcher(token: string): void {
+    const stop = this.handoffWatchers.get(token)
+    if (stop) {
+      this.handoffWatchers.delete(token)
+      try { stop() } catch { /* ignore */ }
+    }
+  }
+
+  /**
+   * 半自动平台（如微信公众号）交接给人工扫码发表后的后台自动侦测器。
+   *
+   * 全程只读、绝不替用户点击发布：每 3 秒检测窗口是否出现明确发表成功信号或跳转发表记录页；
+   * 一旦确认发表完成，自动把任务标记为 success、尝试抓取微信文章链接（审核中则入持久化补链）、
+   * 推 SSE 给网页端，并延迟关闭窗口——免去用户扫完码还要手工切回点 4 步确认。
+   */
+  private watchSemiAutoCompletion(
+    id: number,
+    token: string,
+    win: BrowserWindow,
+    accountId: number,
+    articleId: number,
+    articleTitle: string,
+    startedAt: number,
+    spec: PlatformSpec,
+  ): void {
+    this.stopHandoffWatcher(token)
+    if (spec.key !== 'gongzhonghao') return
+    let stopped = false
+    let checking = false
+    let ticks = 0
+    const deadline = Date.now() + 30 * 60_000
+
+    const stop = () => {
+      if (stopped) return
+      stopped = true
+      clearInterval(interval)
+      if (this.handoffWatchers.get(token) === stop) this.handoffWatchers.delete(token)
+    }
+
+    const finalize = async (foundUrl: string | null) => {
+      if (stopped) return
+      stop()
+      const now = Date.now()
+      const done = getSqlite().transaction(() => {
+        const updated = getDb()
+          .update(distributions)
+          .set({
+            status: 'success',
+            resultSource: 'manual_confirmed',
+            confirmedAt: now,
+            finishedAt: now,
+            publishedAt: now,
+            url: foundUrl,
+            ownerPid: null,
+            instruction: null,
+            error: null,
+            errorCode: null,
+            phase: foundUrl ? '扫码发表完成' : '扫码发表完成（链接待同步）',
+          })
+          .where(and(eq(distributions.id, id), eq(distributions.attemptId, token), eq(distributions.status, 'awaiting_manual')))
+          .returning()
+          .get()
+        if (updated) articleService.markPublished(articleId)
+        return updated
+      })()
+      if (!done) return
+      this.setManualQr(id, null)
+      logger.info('dispatch', `#${id} 侦测到${spec.name}扫码发表完成 url=${foundUrl ?? '待同步'}`)
+      if (!foundUrl) this.scheduleLinkRetry(id, accountId, articleTitle, startedAt)
+      this.push(id)
+      this.nudgeQueue()
+      const closeTimer = setTimeout(() => {
+        try {
+          if (this.handoffs.get(token) === win) this.closeHandoff(token)
+        } catch {
+          /* 用户可能已经手动关闭窗口 */
+        }
+      }, 2000)
+      closeTimer.unref?.()
+    }
+
+    const poll = async () => {
+      if (stopped || checking) return
+      if (Date.now() > deadline || win.isDestroyed()) {
+        stop()
+        return
+      }
+      const row = this.get(id)
+      if (!row || row.status !== 'awaiting_manual' || row.attemptId !== token) {
+        stop()
+        return
+      }
+      checking = true
+      ticks += 1
+      try {
+        const url = win.webContents.getURL()
+        if (!url || /bizlogin|\/cgi-bin\/login/.test(url)) return
+
+        // 1. 直接停在了文章公开页
+        const directUrl = publicContentUrl(url.replace(/^http:/i, 'https:'), spec.key)
+        if (directUrl) {
+          await finalize(directUrl)
+          return
+        }
+
+        // 1.5 实时抓取/刷新管理员确认二维码并同步给主站（二维码过期时自动点刷新重抓）
+        const qr = await captureWechatQrSnapshot(win, { autoRefresh: true }).catch(() => null)
+        if (qr?.found && qr.dataUrl) {
+          this.setManualQr(id, { dataUrl: qr.dataUrl, hint: qr.hint })
+        }
+
+        const leftEditor = !/appmsg_edit|action=edit/.test(url)
+        const onPublishList = /mp\.weixin\.qq\.com\/cgi-bin\/appmsgpublish/.test(url)
+
+        // 2. 在页面 DOM 上只读侦测明确的发表/群发成功状态（排除仅保存草稿）
+        let pageConfirmed = onPublishList
+        const wc = win.webContents as unknown as { executeJavaScript?: (code: string) => Promise<unknown> }
+        if (!pageConfirmed && typeof wc.executeJavaScript === 'function') {
+          const signal = await wc
+            .executeJavaScript(`(() => {
+              const text = (document.body && document.body.innerText) || '';
+              if (/发表成功|群发成功|已成功发表|已群发|发表已完成|已发送给/.test(text)) {
+                // 确认不是留在「已保存为草稿」提示里
+                if (!/已保存为草稿/.test(text) || /发表成功|群发成功|已成功发表/.test(text)) return 'success_text';
+              }
+              return '';
+            })()`)
+            .catch(() => '')
+          if (signal === 'success_text') pageConfirmed = true
+        }
+
+        if (pageConfirmed) {
+          await new Promise((r) => setTimeout(r, 1500))
+          const foundUrl = await publishedContentService
+            .findUrlByTitle(accountId, articleTitle, { afterMs: startedAt })
+            .catch(() => null)
+          await finalize(foundUrl)
+          return
+        }
+
+        // 3. 页面离开了编辑页（如跳回首页）但没捕到提示文案：每 15 秒用发表列表核验一次，查到同标题新记录才自动完结
+        if (leftEditor && ticks % 5 === 0) {
+          const foundUrl = await publishedContentService
+            .findUrlByTitle(accountId, articleTitle, { afterMs: startedAt })
+            .catch(() => null)
+          if (foundUrl) await finalize(foundUrl)
+        }
+      } catch {
+        /* 窗口导航中或临时执行失败，下一轮继续 */
+      } finally {
+        checking = false
+      }
+    }
+
+    const interval = setInterval(() => { void poll() }, 3000)
+    interval.unref?.()
+    this.handoffWatchers.set(token, stop)
+    if (typeof (win as unknown as { on?: (event: string, cb: () => void) => void }).on === 'function') {
+      win.on('closed', stop)
+    }
+  }
+
   private closeHandoff(token: string): void {
+    this.stopHandoffWatcher(token)
     const win = this.handoffs.get(token)
     if (win) {
       sessionManager.closeAttemptWindow(token, win)
@@ -379,7 +882,11 @@ class DispatchService {
     // An article URL in the handoff window is a candidate, not proof that this task was published.
     const win = this.handoffs.get(token)
     if (win && !win.isDestroyed()) {
-      const url = publicContentUrl(win.webContents.getURL(), initial.platform)
+      const rawWinUrl = win.webContents.getURL()
+      const normalizedWinUrl = initial.platform === 'gongzhonghao'
+        ? rawWinUrl.replace(/^http:\/\/mp\.weixin\.qq\.com\//i, 'https://mp.weixin.qq.com/')
+        : rawWinUrl
+      const url = publicContentUrl(normalizedWinUrl, initial.platform)
       if (url) return { kind: 'found', url, message: '人工窗口当前显示平台文章链接，请核对文章和发布状态后确认。' }
     }
 
@@ -390,17 +897,17 @@ class DispatchService {
       if (latest.attemptId !== token || latest.status !== initial.status) throw new DispatchError('任务状态已变化，请刷新')
       const candidates = result.items.filter(item =>
         item.lastSeenAt === result.lastSyncedAt &&
-        item.title.trim() === article.title.trim() &&
+        titlesMatchForPlatform(item.title, article.title, initial.platform) &&
         (!item.publishedAt || !initial.startedAt || item.publishedAt >= initial.startedAt - 5 * 60_000) &&
         !/草稿|删除|失败|拒绝|驳回|未发布/.test(item.platformStatus) &&
-        !!item.url && !!publicContentUrl(item.url, initial.platform),
+        !!item.url && !!publicContentUrl(item.url.replace(/^http:/i, 'https:'), initial.platform),
       )
       if (candidates.length > 1) return { kind: 'ambiguous', message: '平台列表中有多篇同标题内容，请打开平台核对后填写链接。' }
       if (!candidates.length) return { kind: 'not_found', message: '平台最新内容列表中未找到可确认的同标题链接。内容可能仍在审核或尚未出现在第一页，请在平台核对。' }
       const item = candidates[0]
       return {
         kind: 'found',
-        url: publicContentUrl(item.url!, initial.platform)!,
+        url: publicContentUrl(item.url!.replace(/^http:/i, 'https:'), initial.platform)!,
         ...(item.publishedAt ? { publishedAt: item.publishedAt } : {}),
         message: `平台列表找到同标题内容，平台状态：${item.platformStatus}。请核对是否为本次任务后确认。`,
       }
@@ -416,7 +923,10 @@ class DispatchService {
     const data = parsed.data, d = this.required(id)
     if (!['awaiting_manual','needs_review'].includes(d.status)) throw new DispatchError(`任务状态为 ${d.status}，不可重复确认`)
     if (d.attemptId !== data.attemptId) throw new DispatchError('人工确认版本令牌冲突，请刷新')
-    const url = data.url ? publicContentUrl(data.url,d.platform) : null
+    const normalizedManualUrl = data.url && d.platform === 'gongzhonghao'
+      ? data.url.trim().replace(/^http:\/\/mp\.weixin\.qq\.com\//i, 'https://mp.weixin.qq.com/')
+      : data.url
+    const url = normalizedManualUrl ? publicContentUrl(normalizedManualUrl, d.platform) : null
     if (data.url && !url) throw new DispatchError('请填写该平台的真实 HTTPS 文章链接',400)
     if (data.publishedAt && data.publishedAt > Date.now()+60_000) throw new DispatchError('发布时间不能在未来',400)
     this.assertManualOwner(d)
@@ -435,11 +945,63 @@ class DispatchService {
     // 人工确认成功但没填链接：多半还在审核期，和自动发布一样排一次自动补链接。
     if (data.outcome === 'success' && !url) {
       const article = articleService.get(d.articleId)
-      if (article) this.scheduleLinkRetry(id, d.accountId, article.title)
+      if (article) this.scheduleLinkRetry(id, d.accountId, article.title, d.startedAt ?? d.createdAt)
     }
     this.push(id)
     this.nudgeQueue()
     return confirmed
+  }
+
+  /**
+   * 由云端主站状态反向收敛本机分发记录（实现网页端 ↔ 文桥客户端双向同步）。
+   *
+   * 典型场景：
+   *  - 网页端把「待核对」标成已失败 → 本机同步收敛为 failed，立刻释放本地队列锁；
+   *  - 网页端手动回填公开链接 → 本机同步收敛为 success 并写入 url，停止继续审核轮询；
+   *  - 网页端对旧任务点了「重试」（云端回到 queued）→ 本机旧的未终态行收敛为 failed，放行新轮次执行。
+   */
+  reconcileFromCloud(
+    id: number,
+    input: { status: 'success' | 'failed' | 'canceled'; url?: string | null; error?: string | null; phase?: string },
+  ): Distribution | undefined {
+    const d = this.get(id)
+    if (!d) return undefined
+    const nextUrl = input.url?.trim() || d.url || null
+    const alreadyMatched =
+      d.status === input.status &&
+      (input.status !== 'success' || !input.url || d.url === nextUrl)
+    if (alreadyMatched) return d
+    if (d.attemptId) {
+      this.closeHandoff(d.attemptId)
+    }
+    const now = Date.now()
+    const updated = getSqlite().transaction(() => {
+      const done = getDb()
+        .update(distributions)
+        .set({
+          status: input.status,
+          resultSource: input.status === 'success' ? 'manual_confirmed' : d.resultSource,
+          confirmedAt: d.confirmedAt ?? now,
+          finishedAt: d.finishedAt ?? now,
+          ownerPid: null,
+          instruction: null,
+          phase: input.phase ?? '主站已同步',
+          publishedAt: input.status === 'success' ? (d.publishedAt ?? now) : d.publishedAt,
+          url: input.status === 'success' ? nextUrl : d.url,
+          error: input.status === 'success' ? null : (input.error ?? d.error ?? '已在主站更新状态'),
+          errorCode: null,
+        })
+        .where(eq(distributions.id, id))
+        .returning()
+        .get()
+      if (done && input.status === 'success') articleService.markPublished(d.articleId)
+      return done
+    })()
+    if (updated) {
+      this.push(id)
+      this.nudgeQueue()
+    }
+    return updated
   }
   async runOne(id:number):Promise<Distribution | undefined> { return (await this.execute(id,'auto')).distribution }
   async fillOne(id:number):Promise<Distribution | undefined> { return (await this.execute(id,'manual_prepare')).distribution }
@@ -459,8 +1021,10 @@ class DispatchService {
       if (!article||!account) throw new DispatchError('文章或账号不存在')
       const spec=SPECS[account.platform as PlatformKey]
       if (!spec) throw new DispatchError('未支持的平台')
+      const semiAuto = mode === 'auto' && Boolean(spec.semiAutoPublish)
       if (mode==='auto') {
         const errors=validateFor(article,account.platform as PlatformKey)
+          .filter(msg => !(semiAuto && msg.includes('封面')))
         if(errors.length)throw new DispatchError(`内容不满足${spec.name}发布要求：${errors.join('；')}`)
       }
       for(const warning of warnFor(article,account.platform as PlatformKey))logger.warn('dispatch',warning)
@@ -482,10 +1046,19 @@ class DispatchService {
         },
       });a.runtime=runtime
       const win=runtime.window
+      const payload=adapt(article,account.platform as PlatformKey)
+      if (!payload.author && account.nickname) payload.author = account.nickname
+      let initialWechatQr: { qrDataUrl: string | null; hint: string | null; blockedReason: string | null } = {
+        qrDataUrl: null,
+        hint: null,
+        blockedReason: null,
+      }
       const result=await runtime.run(async()=>{
         runtime.phase('打开创作页')
-        const editor=await resolveEditorUrl(win,spec,m=>runtime.phase(m))
-        runtime.assertActive();await win.loadURL(editor)
+        const editor=await resolveEditorUrl(win,spec,m=>runtime.phase(m),payload.format)
+        runtime.assertActive();await safeLoadURL(win, editor, {
+          onRedirectAbort: (landed) => logger.info('dispatch', `#${id} 创作页重定向中断初始导航，已落定至 ${landed}`),
+        })
         /**
          * 记录加载后的实际 URL。
          *
@@ -553,36 +1126,90 @@ class DispatchService {
         const state=await checkLogin(win,spec)
         runtime.assertActive()
         if(!state.online)throw new DispatchError('账号登录已失效，请到账号页重新登录后再执行')
-        const payload=adapt(article,account.platform as PlatformKey)
         const opts={operation:runtime,onLog:(message:string)=>{runtime.phase(message);logger.info('dispatch',`#${id} ${message}`)}}
-        if(mode==='auto')return publish(win,spec,payload,opts)
+        if(mode==='auto' && !semiAuto)return publish(win,spec,payload,opts)
         if(mode==='probe') {
           probe=await probePublish(win,spec,payload,{...opts,...options});return {}
         }
-        await fillEditor(win,spec,payload,{...opts,softCover:true});return {}
+        await fillEditor(win,spec,payload,{...opts,softCover:true})
+        if (semiAuto && spec.key === 'gongzhonghao') {
+          runtime.phase('正在唤起管理员扫码确认')
+          initialWechatQr = await triggerWechatPublishAndCaptureQr(win, opts.onLog).catch(() => ({
+            qrDataUrl: null,
+            hint: null,
+            blockedReason: null,
+          }))
+        }
+        return {}
       })
       runtime.assertActive()
-      if(mode!=='auto') {
-        const changed=this.owned(a,{status:runtime.submitted?'needs_review':'awaiting_manual',handedOffAt:Date.now(),
-          phase:'等待人工确认',instruction:'请在原窗口完成操作，再明确确认发布结果；本任务不会自动执行。',ownerPid:process.pid})
-        if(changed){this.handoffs.set(a.token,raw);runtime.dispose();handoff=true;sessionManager.revealAttemptWindow(a.token,raw)}
+      if(mode!=='auto' || semiAuto) {
+        const isScanHandoff = Boolean(spec.semiAutoPublish) && mode !== 'probe'
+        const hasQr = Boolean(initialWechatQr.qrDataUrl)
+        const manualInstruction = isScanHandoff
+          ? hasQr
+            ? '标题、作者、排版正文、摘要与封面已自动填好，请直接扫描主站页面展示的管理员二维码确认发表；扫码后将自动识别完成并回填链接。'
+            : initialWechatQr.blockedReason
+              ? `内容已自动填好，但微信发表前提示「${initialWechatQr.blockedReason}」，请在弹出的窗口中核对后点击「发表」扫码完成。`
+              : '标题、作者、排版正文、摘要与封面已自动填好，请在弹出的窗口中确认并点击「发表」扫码完成；发表后将自动识别并回填链接。'
+          : '请在原窗口完成操作，再明确确认发布结果；本任务不会自动执行。'
+        const changed=this.owned(a,{
+          status:runtime.submitted?'needs_review':'awaiting_manual',
+          handedOffAt:Date.now(),
+          phase: isScanHandoff ? (hasQr ? '待管理员扫码确认' : '待扫码发表') : '等待人工确认',
+          instruction: manualInstruction,
+          ownerPid:process.pid,
+        })
+        if(changed){
+          this.handoffs.set(a.token,raw)
+          runtime.dispose()
+          handoff=true
+          if (hasQr && initialWechatQr.qrDataUrl) {
+            this.setManualQr(id, { dataUrl: initialWechatQr.qrDataUrl, hint: initialWechatQr.hint })
+          }
+          if (isScanHandoff && typeof (raw as unknown as { setTitle?: (t: string) => void }).setTitle === 'function') {
+            try { raw.setTitle(`${spec.name} · ${hasQr ? '已弹出管理员扫码确认，可在主站或本窗口直接扫码' : '内容已填好，请确认后点击「发表」扫码完成'}`) } catch { /* ignore */ }
+          }
+          sessionManager.revealAttemptWindow(a.token,raw)
+          if (isScanHandoff) {
+            this.watchSemiAutoCompletion(id, a.token, raw, d.accountId, d.articleId, article.title, d.startedAt ?? Date.now(), spec)
+          }
+        }
         this.push(id)
         return {distribution:changed??this.required(id),probe}
       }
       /**
-       * 存下来的必须是文章地址，不能是发布成功那个引导页。
+       * 存下来的必须是已生效的公开文章地址，不能是引导页或审核中的 404 链接。
        *
-       * 百家号发完停在 `/builder/rc/clue`，公开链接要等稿子进了已发布列表才存在。
-       * 之前抓不到就直接把引导页存进 `url`，网页那边「查看」点开的是后台首页——
-       * 用户看到的就是这个。这里再认领一次：拿到了就用，拿不到宁可留空，
-       * 让网页按「已提交，链接待审核通过」显示，也不给一个假链接。
+       * 若执行器已明确判定 `pendingReview`（如 CSDN 提示「正在审核中」且公开页 404），
+       * 或未能取得有效文章地址，则把本地记录落为 `pending_review`（平台审核中），
+       * 不提前标为成功；等后台巡检确认审核通过并校验公开链接生效后再转 `success`，
+       * 若平台审核未通过则转 `failed` 并提醒用户。
        */
-      let publishedUrl = result.url ?? null
-      if (publishedUrl && !isArticleUrl(d.platform, publishedUrl)) {
+      const pendingReview = Boolean(result.pendingReview)
+      let publishedUrl = pendingReview ? null : (result.url ?? null)
+      if (!pendingReview && (!publishedUrl || !isArticleUrl(d.platform, publishedUrl))) {
         const found = await publishedContentService
-          .findUrlByTitle(d.accountId, article.title)
+          .findUrlByTitle(d.accountId, article.title, { afterMs: d.startedAt ?? Date.now() })
           .catch(() => null)
         publishedUrl = found ?? null
+      }
+      if (pendingReview || !publishedUrl) {
+        const waiting = this.owned(a, {
+          status: 'pending_review',
+          resultSource: 'automatic',
+          publishedAt: null,
+          finishedAt: Date.now(),
+          url: null,
+          error: null,
+          errorCode: null,
+          phase: '平台审核中',
+          instruction: result.reviewNote ?? '已提交至平台，等待审核通过后自动获取公开链接',
+          ownerPid: null,
+        })
+        this.scheduleLinkRetry(id, d.accountId, article.title, d.startedAt ?? Date.now())
+        this.push(id)
+        return { distribution: waiting ?? this.required(id), probe }
       }
       const done=getSqlite().transaction(()=>{
         const row=this.owned(a,{status:'success',resultSource:'automatic',publishedAt:Date.now(),finishedAt:Date.now(),
@@ -590,22 +1217,42 @@ class DispatchService {
         if(row)articleService.markPublished(d.articleId)
         return row
       })()
-      // 审核期的平台（头条号、抖音、百家号）发完那一刻没有公开链接，几小时后才有。
-      // 以前只在成功这一瞬间认领一次，之后再也不试，客户只能自己去浏览器里复制。
-      if (!publishedUrl) this.scheduleLinkRetry(id, d.accountId, article.title)
       this.push(id)
       return {distribution:done??this.required(id),probe}
     } catch(error) {
       const current=this.required(id)
       const sent=current.submissionDisposition==='possibly_sent'
-      // 可能已经提交到平台时，窗口不能销毁：页面上就是「到底发出去没有」的唯一现场，
-      // 而「打开人工窗口」按钮只能拿回一个还活着的窗口（handoffs 里没有就必然报错）。
-      // 之前无论成败都 stopWindow 销毁，等于让那个按钮在任何一次失败后都点不动。
+      // 可能已经提交到平台时，窗口不能销毁：先尝试自动核实是否其实已经发出去了（避免超时误报打扰用户）
       if(sent) a.runtime?.dispose()
       else if(a.runtime) this.stopWindow(a,'执行结束或失败')
+
+      if (sent) {
+        const autoVerifiedUrl = await this.tryAutoVerifyPublished(current, a.win).catch(() => null)
+        if (autoVerifiedUrl) {
+          logger.info('dispatch', `#${id} 提交后遇异常但自动核实已发布 url=${autoVerifiedUrl}`)
+          const done = getSqlite().transaction(() => {
+            const row = this.owned(a, {
+              status: 'success',
+              resultSource: 'automatic',
+              publishedAt: Date.now(),
+              finishedAt: Date.now(),
+              url: autoVerifiedUrl,
+              error: null,
+              errorCode: null,
+              phase: '自动核实已发布',
+              ownerPid: null,
+            })
+            if (row) articleService.markPublished(current.articleId)
+            return row
+          })()
+          this.push(id)
+          return { distribution: done ?? this.required(id), probe }
+        }
+      }
+
       const message=error instanceof Error?error.message:String(error)
       const code=typeof(error as {code?:unknown})?.code==='string' ? (error as {code:string}).code : 'execution_failed'
-      const changed=this.owned(a,{status:sent?'needs_review':'failed',error:sent?`${message}；平台可能已收到投稿，请核对结果后再处理`:message,
+      const changed=this.owned(a,{status:sent?'needs_review':'failed',error:sent?`${message}；平台可能已收到投稿，可点击「自动核实」确认或人工处理`:message,
         errorCode:code,finishedAt:Date.now(),ownerPid:null,phase:'执行已停止',retryCount:current.retryCount+1})
       // 交接给人工时把窗口登记进 handoffs，finally 就不会关它；
       // 「打开人工窗口」正是从这里取窗口，取不到才报「已关闭或客户端已重启」。
@@ -723,7 +1370,20 @@ class DispatchService {
   startScheduler(intervalMs=60_000):void {
     if(this.timer)return
     this.timer=setInterval(()=>{void this.runDue().catch(()=>{})},intervalMs)
+    // 启动 45 秒后先补一次重启前遗留的审核期文章链接，之后每 10 分钟巡检一次
+    this.backfillStartupTimer=setTimeout(()=>{
+      void this.backfillMissingUrls().catch(e => logger.warn('dispatch', '启动补链巡检失败', e instanceof Error ? e.message : String(e)))
+    },45_000)
+    this.backfillStartupTimer.unref?.()
+    this.backfillTimer=setInterval(()=>{
+      void this.backfillMissingUrls().catch(e => logger.warn('dispatch', '定时补链巡检失败', e instanceof Error ? e.message : String(e)))
+    },10 * 60_000)
+    this.backfillTimer.unref?.()
   }
-  stopScheduler():void {if(this.timer)clearInterval(this.timer);this.timer=undefined}
+  stopScheduler():void {
+    if(this.timer)clearInterval(this.timer);this.timer=undefined
+    if(this.backfillStartupTimer)clearTimeout(this.backfillStartupTimer);this.backfillStartupTimer=undefined
+    if(this.backfillTimer)clearInterval(this.backfillTimer);this.backfillTimer=undefined
+  }
 }
 export const dispatchService=new DispatchService()
